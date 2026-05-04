@@ -1,0 +1,4 @@
+dataset,pandora_f1,pandora_em,pandora_steps,stop_rag_best_f1_at_pandora_budget,stop_rag_best_em_at_pandora_budget,stop_rag_steps_at_budget_match,stop_rag_threshold_at_budget_match,stop_rag_steps_to_reach_pandora_f1,stop_rag_threshold_to_reach_pandora_f1
+2wikimultihopqa,0.582,,1.86,,,,,,
+hotpotqa,0.666,,1.81,0.4110214734972629,0.308,1.0,-0.12,,
+musique,0.424,,3.58,0.23970030024882144,0.17266187050359713,3.2038369304556356,-0.2,,

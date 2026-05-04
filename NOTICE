@@ -1,0 +1,20 @@
+Copyright 2026 Pandora-RAG authors
+
+This bundle includes Pandora-authored method code and analysis utilities for
+the Pandora-RAG paper package.
+
+Unless otherwise noted, the Pandora-authored portions of this bundle are
+licensed under the Apache License, Version 2.0. See `LICENSE`.
+
+Third-party assets and comparison components are not relicensed by this file.
+In particular:
+
+- `baselines/stop_rag_pandora/` contains repo-aligned comparison code derived
+  from external projects, should be treated under its upstream terms, and is
+  excluded from the intended final public bundle.
+- Benchmark datasets, model weights, caches, and large external artifacts are
+  intentionally excluded from this bundle and must be obtained separately under
+  their respective upstream licenses or usage terms.
+
+See `THIRD_PARTY.md` and `README.md` for the current handling policy used by
+the anonymized paper bundle.

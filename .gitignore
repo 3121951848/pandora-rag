@@ -1,0 +1,82 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+eggs/
+*.egg
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Environment & secrets
+.env
+*.env
+!.env.example
+
+# Hugging Face cache
+.hf_cache/
+.hf_home/
+
+# Model weights, checkpoints, caches
+*.bin
+*.safetensors
+*.pth
+*.pt
+*.ckpt
+*.h5
+checkpoints/
+models/
+caches/
+logs/
+
+# Data (not redistributed)
+data/
+datasets/
+*.jsonl
+!repro/splits/*.json
+!results/**/*.json
+!results/**/*.csv
+
+# OS
+.DS_Store
+Thumbs.db
+
+# pytest
+.pytest_cache/
+htmlcov/
+.coverage
+
+# Mypy
+.mypy_cache/
+
+# Ruff
+.ruff_cache/
+
+# LaTeX / overleaf
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.synctex.gz
+*.toc

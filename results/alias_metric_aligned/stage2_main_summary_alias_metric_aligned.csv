@@ -1,0 +1,4 @@
+dataset,probe_f1,probe_steps,oracle_f1,oracle_steps,f1_global_weitzman_f1,gap_to_best_fixed
+hotpotqa,0.6579,1.70,0.7810,1.58,0.7092,-0.0197
+musique,0.4016,3.32,0.5156,2.14,0.4420,-0.0129
+2wiki,0.5893,1.85,0.6954,1.59,0.6449,-0.0015

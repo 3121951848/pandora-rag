@@ -1,0 +1,7 @@
+dataset,method,f1,error_rate,steps,gamma,alpha
+hotpotqa,Probe,0.659,0.299,1.72,0.5,0.1
+hotpotqa,Probe+E-value,0.666,0.291,1.81,0.5,0.1
+musique,Probe,0.424,0.576,3.56,0.5,0.1
+musique,Probe+E-value,0.424,0.576,3.58,0.5,0.1
+2wiki,Probe,0.570,0.403,1.77,0.5,0.1
+2wiki,Probe+E-value,0.582,0.392,1.86,0.5,0.1
