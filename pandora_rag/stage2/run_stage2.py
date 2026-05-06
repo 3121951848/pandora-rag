@@ -3,9 +3,9 @@ Stage-2 pipeline for Pandora-RAG.
 
 Covers:
   A. Build Oracle step labels from Stage-1 cached trajectories
-  B. Train Neural Probe（完整数据用双分支 `ProbeMLP_v2`，`--shallow-only` 用浅层 `ProbeMLP`）：
-     默认使用 F1 回归（sigmoid + weighted Huber），可选回退为二分类 Focal BCE（Phase B）
-  C. Tune stop threshold on dev split（Phase C：GW(dev) 步数约束 + Pareto 分数 F1−λ·归一化成本；P1 支持保守逐步阈值 refinement）
+  B. Train Neural Probe; full data uses two-branch `ProbeMLP_v2`, while `--shallow-only` uses shallow `ProbeMLP`:
+     Default was F1 regression (sigmoid + weighted Huber); binary Focal BCE is available and is the main-paper setting.
+  C. Tune stop threshold on dev split (Phase C: GW(dev) step constraint + Pareto score F1-lambda*normalized_cost; P1 supports conservative per-step threshold refinement).
   D. Evaluate on test and compare with baselines
 
 Usage:
@@ -19,18 +19,18 @@ Usage:
   python -m stage2.run_stage2 --hidden-state-key mean_pool --artifact-suffix ablate_hidden_mean_pool
   python -m stage2.run_stage2 --hidden-state-key last_mean_blend --artifact-suffix ablate_hidden_last_mean_blend
   python -m stage2.run_stage2 --hidden-branch-residual --artifact-suffix ablate_hidden_residual
-  # Hidden 消融：三数据集统一二分类时显式传 --probe-target binary（覆盖表内 per-dataset probe_target）
+  # Hidden ablation: pass --probe-target binary explicitly when using binary supervision for all three datasets, overriding per-dataset table entries.
   python -m stage2.run_stage2 --per-dataset-optimal --probe-target binary --artifact-suffix pdopt_binary_last_token
   python -m stage2.run_stage2 --per-dataset-optimal --probe-target binary --hidden-branch-residual --artifact-suffix pdopt_binary_hidden_residual
-  # 序列建模消融（plan §二.3）：混合最优头（省略 --probe-target）见 pdopt_true_*；全 f1 对照见 pdopt_seqhist / pdopt_seq_gru
+  # Sequence-modeling ablation (plan Section 2.3): mixed best heads omit --probe-target and use pdopt_true_*; all-F1 comparisons use pdopt_seqhist / pdopt_seq_gru.
   python -m stage2.run_stage2 --per-dataset-optimal --artifact-suffix pdopt_true_baseline
   python -m stage2.run_stage2 --per-dataset-optimal --seq-history-features --artifact-suffix pdopt_true_seqhist
   python -m stage2.run_stage2 --per-dataset-optimal --sequence-gru --artifact-suffix pdopt_true_seq_gru
   python -m stage2.run_stage2 --per-dataset-optimal --probe-target f1 --seq-history-features --artifact-suffix pdopt_seqhist
   python -m stage2.run_stage2 --per-dataset-optimal --probe-target f1 --sequence-gru --artifact-suffix pdopt_seq_gru
-  # Lite Probe（部署口径浅层：步数/检索分/廉价词面，无 NLI/熵/自洽/ROUGE 边际新颖度等）
+  # Lite Probe with deployable shallow features: step, retrieval score, and cheap lexical features; no NLI, entropy, self-consistency, or ROUGE marginal novelty.
   python -m stage2.run_stage2 --per-dataset-optimal --probe-feature-mode lite --artifact-suffix probe_lite
-  （汇总报告写入 docs/stage2_report*.md；CSV/PNG 仍在 results/。rethreshold-only：加载已有 checkpoint，不重训。）
+  （Summary reports are written to docs/stage2_report*.md; CSV/PNG files remain in results/. rethreshold-only loads an existing checkpoint without retraining.）
 """
 
 from __future__ import annotations
@@ -66,14 +66,14 @@ from pretest.utils.weitzman import (
 
 LOGGER = logging.getLogger(__name__)
 
-# 11 维基础 + 7 维步间/历史代理 + cumulative_cost_ratio + Phase D4(3) + P2 稳定性/重写/overlap(9)
+# 11 base dimensions + 7 step-delta/history proxy dimensions + cumulative_cost_ratio + Phase D4(3) + P2 stability/rewrite/overlap(9)
 BASE_SHALLOW_FEATURE_DIM = 31
 # Lite：k_norm + retrieval_score + Δretrieval + cum_cost_ratio + log1p(token/latency)
-# + D4 中廉价二值/ streak（无 ROUGE 边际新颖度）+ P2 词面/重写（无 history_best_* 需额外打分器的 gap）
+# + D4 cheap binary / streak features in（no ROUGE marginal novelty）+ P2 lexical/rewrite（no history_best_* gap features requiring extra scorers）
 LITE_SHALLOW_FEATURE_DIM = 15
-# 历史兼容名：不含序列聚合维（与 XGBoost 基线、旧 checkpoint 一致）
+# Legacy-compatible name: excludes sequence-aggregation dimensions, matching the XGBoost baseline and old checkpoints.
 SHALLOW_FEATURE_DIM = BASE_SHALLOW_FEATURE_DIM
-# 序列聚合（plan §二.3 建议 A）：teacher forcing 训练 / 自回归推理
+# Sequence aggregation (plan Section 2.3 option A): teacher-forcing training / autoregressive inference.
 SEQ_AGG_FEATURE_DIM = 3
 LITE_SHALLOW_FEATURE_NAMES: Tuple[str, ...] = (
     "k_norm",
@@ -130,7 +130,7 @@ ThresholdSpec = Union[float, Dict[int, float]]
 
 
 def effective_shallow_dim(cfg: Stage2Config) -> int:
-    """GRU 序列探针不扩维；否则可选拼接 SEQ_AGG（oracle teacher / 推理用自回归 pred）。"""
+    """GRU sequence probes do not expand dimensions; otherwise SEQ_AGG can be appended (oracle teacher for training / autoregressive predictions for inference)."""
     base = LITE_SHALLOW_FEATURE_DIM if cfg.probe_feature_mode == "lite" else BASE_SHALLOW_FEATURE_DIM
     if bool(cfg.sequence_gru):
         return base
@@ -139,23 +139,23 @@ def effective_shallow_dim(cfg: Stage2Config) -> int:
     return base
 
 
-# D4：ROUGE-L 用截断词序列，避免超长 retrieved_doc 导致 LCS 过慢
+# D4: compute ROUGE-L on truncated token sequences to avoid slow LCS on very long retrieved_doc fields.
 _D4_ROUGE_MAX_TOKENS = 256
 
-# Per-dataset 最优：来自 Stage2 消融（dev 选参，见 docs/plan-04-10.md §二.2）
-# 值：(compress_dim, train_margin_min_abs, probe_target, hidden_branch_residual)
-# 2026-04-11 修正：三数据集均以 binary 头为优。
-# 旧注"HotpotQA/MuSiQue binary 与 f1 数值相同"及"2Wiki f1 更优"均源于将旧 binary 运行结果
-# 误贴 f1 标签，实际 pdopt_f1_baseline 补跑后 binary 在三数据集均领先 0.05-0.07 F1。
-# 2026-04-11 更新：2Wiki 以 --hidden-branch-residual 为最优（+0.0275 F1，0.3463→0.3738）；
-# HotpotQA/MuSiQue last_token 仍为最优，残差未带来净收益。
+# Per-dataset optima from Stage 2 ablations with dev-selected parameters; see docs/plan-04-10.md Section 2.2.
+# Value format: (compress_dim, train_margin_min_abs, probe_target, hidden_branch_residual).
+# 2026-04-11 correction: binary heads are best on all three datasets.
+# The old notes claiming HotpotQA/MuSiQue binary equaled f1 and 2Wiki f1 was better came from mislabeled old binary runs
+# as f1; after rerunning pdopt_f1_baseline, binary leads by 0.05-0.07 F1 on all three datasets.
+# 2026-04-11 update: 2Wiki is best with --hidden-branch-residual (+0.0275 F1, 0.3463->0.3738);
+# HotpotQA/MuSiQue still prefer last_token; the residual branch brings no net gain.
 PER_DATASET_OPTIMAL: Dict[str, Tuple[int, float, Literal["binary", "f1"], bool]] = {
     "hotpotqa": (256, 0.0, "binary", False),
     "musique": (256, 0.0, "binary", False),
     "2wiki": (64, 0.02, "binary", True),
 }
 
-# 兼容旧名（仅 compress + margin，不含 probe_target）
+# Backward-compatible alias: only compress + margin, no probe_target.
 PER_DATASET_OPTIMAL_COMPRESS_AND_MARGIN: Dict[str, Tuple[int, float]] = {
     k: (v[0], v[1]) for k, v in PER_DATASET_OPTIMAL.items()
 }
@@ -169,19 +169,19 @@ class Stage2Config:
     oracle_cost_metric: str = "fixed"
     root_dir: Path = Path(".")
     hidden_state_key: str = "last_token"
-    # full：31 维浅层（与历史一致）；lite：15 维部署口径（无 NLI/熵/自洽/ROUGE 边际新颖度等昂贵特征）
+    # full: 31 shallow dimensions (legacy); lite: 15 deployable shallow dimensions without expensive NLI, entropy, self-consistency, or ROUGE marginal-novelty features.
     probe_feature_mode: Literal["full", "lite"] = "full"
-    # Hidden 分支：在 LayerNorm→Linear→GELU 后加 z+Linear(z) 残差（plan：Residual Compression）。
+    # Hidden branch: add z+Linear(z) residual after LayerNorm -> Linear -> GELU (plan: Residual Compression).
     hidden_branch_residual: bool = False
-    # C1：Shallow-Only — 不使用 Stage1 的 hidden states，仅浅层特征（含 Delta）训练 Probe（w/o Deep Features）。
+    # C1 Shallow-Only: train Probe using only shallow features, including deltas, without Stage 1 hidden states (w/o Deep Features).
     shallow_only: bool = False
-    # §二.3：在浅层拼接「上一步 oracle 标量 / 历史均值 / 历史 max」；推理时用自回归 pred 填这三维。
+    # Section 2.3: append previous-step oracle scalar, history mean, and history max to shallow features; inference fills these three dimensions autoregressively.
     seq_history_features: bool = False
-    # §二.3 建议 B：按轨迹 GRU，不在浅层手工拼历史维（与 seq_history_features 二选一）。
+    # Section 2.3 option B: trajectory-level GRU without manually appending history dimensions; mutually exclusive with seq_history_features.
     sequence_gru: bool = False
     gru_hidden_dim: int = 128
 
-    # Training（浅层单塔 ProbeMLP 用 hidden_dim；完整 Probe 用 ProbeMLP_v2 的 compress / fuse）
+    # Training: shallow single-tower ProbeMLP uses hidden_dim; full Probe uses ProbeMLP_v2 compress / fuse dimensions.
     hidden_dim: int = 256
     compress_dim: int = 64
     fuse_dim: int = 128
@@ -194,29 +194,29 @@ class Stage2Config:
     warmup_epochs: int = 5
     grad_clip_norm: float = 1.0
     margin_weight_floor: float = 0.1
-    # 训练集：丢弃 |Oracle margin| < 此阈值的步（模糊标签）；0 表示不过滤。dev/test 仍用全量步做阈值与评估。
+    # Training set: drop steps with |Oracle margin| below this threshold (ambiguous labels); 0 disables filtering. Dev/test still use all steps for thresholding and evaluation.
     train_margin_min_abs: float = 0.0
-    # Phase B：Focal BCE + label smoothing（None 表示按训练集 Continue 比例自适应 focal 正类权重）
+    # Phase B: Focal BCE + label smoothing; None adapts the focal positive-class weight to the train Continue ratio.
     focal_gamma: float = 2.0
     focal_alpha: Optional[float] = None
     label_smoothing: float = 0.05
-    # Phase C：阈值在 dev 上联合「Pareto 分数 F1−λ·归一化成本」与 GW 步数上界（avg_steps ≤ GW_dev×mult）
+    # Phase C: thresholds on dev combine Pareto score F1-lambda*normalized_cost with a GW step cap (avg_steps <= GW_dev*mult).
     threshold_pareto_lambdas: Tuple[float, ...] = (0.1, 0.3, 0.5, 1.0)
     threshold_gw_steps_cap_mult: float = 1.05
-    # P1：在通过 GW cap 的前提下，允许对逐步阈值做保守 refinement；
-    # 仅当它真正改进 cost-aware utility / matched-budget F1 / Pareto 前沿时才接管主策略。
+    # P1: after satisfying the GW cap, allow conservative per-step threshold refinement;
+    # it takes over only when it improves cost-aware utility, matched-budget F1, or the Pareto frontier.
     enable_step_threshold_refine: bool = True
     step_threshold_refine_passes: int = 3
-    # 结果文件名后缀（如 D3 消融 `--artifact-suffix d3_bce`，避免覆盖默认 `stage2_probe_table_*.csv`）
+    # Artifact filename suffix, e.g. D3 ablation `--artifact-suffix d3_bce`, to avoid overwriting default `stage2_probe_table_*.csv`.
     artifact_suffix: str = ""
-    # rethreshold-only 时 checkpoint 加载后缀：
-    # 1) 若 load_artifact_suffix 非空，优先用它；
-    # 2) 否则回退到 artifact_suffix；
-    # 3) 再回退到默认空后缀（历史 probe_mlp*.pt）。
+    # Checkpoint suffix used in rethreshold-only mode:
+    # 1) use load_artifact_suffix first if non-empty;
+    # 2) otherwise fall back to artifact_suffix;
+    # 3) then fall back to the default empty suffix (legacy probe_mlp*.pt).
     load_artifact_suffix: str = ""
-    # 仅重跑 Phase C 阈值 + test 评估：从 checkpoint 加载权重（不重新训练）。
+    # Rerun only Phase C thresholding and test evaluation: load weights from checkpoint without retraining.
     rethreshold_only: bool = False
-    # Probe 训练目标：binary=Continue/Stop 二分类；f1=回归当前步 F1（0~1）。
+    # Probe target: binary=Continue/Stop classification; f1=regress current-step F1 in [0,1].
     probe_target: Literal["binary", "f1"] = "binary"
 
     @property
@@ -241,7 +241,7 @@ class Stage2Config:
 
 
 class ProbeDataset(Dataset):
-    """浅层 + 可选 hidden；无 hidden 时（shallow-only）仅返回 x_shallow, y, w。"""
+    """Shallow features plus optional hidden states; without hidden states (shallow-only), return only x_shallow, y, w."""
 
     def __init__(
         self,
@@ -294,7 +294,7 @@ class ProbeMLP(nn.Module):
 
 
 class ProbeMLP_v2(nn.Module):
-    """双分支融合：hidden 经 LayerNorm + 压缩，与浅层分支拼接后分类。"""
+    """Two-branch fusion: normalize and compress hidden states, concatenate with the shallow branch, then classify."""
 
     def __init__(
         self,
@@ -344,7 +344,7 @@ class ProbeMLP_v2(nn.Module):
 
 
 class ProbeSequenceGRU(nn.Module):
-    """轨迹级 GRU：与 ProbeMLP_v2 相同的步级编码，再沿时间维 GRU + 逐步 logits。"""
+    """Trajectory-level GRU: same step encoder as ProbeMLP_v2, followed by a temporal GRU and per-step logits."""
 
     def __init__(
         self,
@@ -432,7 +432,7 @@ def _stage2_artifact_tag(cfg: Stage2Config) -> str:
 
 
 def _checkpoint_tag_for_load(cfg: Stage2Config) -> str:
-    """rethreshold-only 的 checkpoint 选择：load_artifact_suffix > artifact_suffix > 空后缀。"""
+    """Checkpoint selection for rethreshold-only: load_artifact_suffix > artifact_suffix > empty suffix."""
     load_suffix = (cfg.load_artifact_suffix or "").strip()
     if not load_suffix:
         load_suffix = (cfg.artifact_suffix or "").strip()
@@ -444,7 +444,7 @@ def _load_probe_from_checkpoint(
     cfg: Stage2Config,
 ) -> Tuple[nn.Module, StandardScaler, str]:
     if not path.is_file():
-        raise FileNotFoundError(f"Probe checkpoint 不存在：{path}")
+        raise FileNotFoundError(f"Probe checkpoint does not exist: {path}")
     try:
         ckpt = torch.load(path, map_location="cpu", weights_only=False)
     except TypeError:
@@ -541,21 +541,21 @@ def _write_json(path: Path, payload: Dict[str, Any]) -> None:
 def _load_trajectories(cfg: Stage2Config, dataset: str, split: str) -> List[Dict[str, Any]]:
     p = cfg.trajectories_dir / dataset / split / "trajectories.jsonl"
     if not p.exists():
-        raise FileNotFoundError(f"缺少 Stage1 轨迹缓存：{p}")
+        raise FileNotFoundError(f"Missing Stage 1 trajectory cache: {p}")
     rows = _read_jsonl(p)
     if not rows:
-        raise RuntimeError(f"轨迹文件为空：{p}")
+        raise RuntimeError(f"Trajectory file is empty: {p}")
     return rows
 
 
 def _infer_hidden_dim(cfg: Stage2Config, dataset: str, split: str, key: str) -> int:
     feat_dir = cfg.features_dir / dataset / split / "hidden_states"
     if not feat_dir.exists():
-        LOGGER.warning("%s 不存在，回退为仅浅层特征。", feat_dir)
+        LOGGER.warning("%s does not exist; falling back to shallow features only.", feat_dir)
         return 0
     sample_files = sorted(feat_dir.glob("*.npz"))
     if not sample_files:
-        LOGGER.warning("%s 为空，回退为仅浅层特征。", feat_dir)
+        LOGGER.warning("%s is empty; falling back to shallow features only.", feat_dir)
         return 0
     for fp in sample_files[:20]:
         try:
@@ -573,7 +573,7 @@ def _infer_hidden_dim(cfg: Stage2Config, dataset: str, split: str, key: str) -> 
                         return int(vec.size)
         except Exception:
             continue
-    LOGGER.warning("无法从 %s 推断 hidden 维度（key=%s），回退为仅浅层特征。", feat_dir, key)
+    LOGGER.warning("Could not infer hidden dimension from %s (key=%s); falling back to shallow features only.", feat_dir, key)
     return 0
 
 
@@ -588,14 +588,14 @@ def _load_hidden_map(
         return {}
     feat_dir = cfg.features_dir / dataset / split / "hidden_states"
     if not feat_dir.exists():
-        LOGGER.warning("%s 不存在，当前 split 使用零向量 hidden。", feat_dir)
+        LOGGER.warning("%s does not exist; current split will use zero-vector hidden states.", feat_dir)
         return {}
 
     out: Dict[Tuple[str, int], np.ndarray] = {}
     bad = 0
     for fp in feat_dir.glob("*.npz"):
         stem = fp.stem
-        # 新格式：{sample_id}_step{k}.npz；旧格式：{sample_id}.npz（视为 step=0 的兜底）。
+        # New format: {sample_id}_step{k}.npz; old format: {sample_id}.npz, treated as a step=0 fallback.
         match = re.match(r"^(?P<sample_id>.+)_step(?P<step>\d+)$", stem)
         if match:
             sample_id = match.group("sample_id")
@@ -627,12 +627,12 @@ def _load_hidden_map(
         except Exception:
             bad += 1
     if bad > 0:
-        LOGGER.warning("%s/%s hidden states 异常文件数：%d", dataset, split, bad)
+        LOGGER.warning("%s/%s hidden-state files with unexpected format: %d", dataset, split, bad)
     return out
 
 
 def _delta_source_scalars(step: Dict[str, Any]) -> Tuple[float, float, float, float, float, float, float]:
-    """用于差分特征的 7 个标量：logprob / self-eval + 原有 5 个连续代理。"""
+    """Seven scalar inputs for delta features: logprob / self-eval plus the original five continuous proxies."""
     return (
         float(step.get("answer_logprob", 0.0) or 0.0),
         float(step.get("self_eval_score", 0.0) or 0.0),
@@ -645,7 +645,7 @@ def _delta_source_scalars(step: Dict[str, Any]) -> Tuple[float, float, float, fl
 
 
 def _canonical_answer_text(value: Any) -> str:
-    """与 Stage1 轨迹中 current_answer 可比对的规范字符串（小写、压缩空白）。"""
+    """Canonical string comparable with current_answer in Stage 1 trajectories: lowercase with compressed whitespace."""
     if value is None:
         return ""
     if isinstance(value, str):
@@ -656,7 +656,7 @@ def _canonical_answer_text(value: Any) -> str:
 
 
 def _prior_retrieved_context(steps_by_k: Dict[int, Dict[str, Any]], k: int) -> str:
-    """第 k 步之前累积的检索正文（不含第 k 步新文档）。"""
+    """Accumulated retrieved text before step k, excluding the newly retrieved document at step k."""
     parts: List[str] = []
     for j in range(1, k):
         s = steps_by_k.get(j)
@@ -703,7 +703,7 @@ def _overlap_ratio(a: set[str], b: set[str]) -> float:
 
 
 def _rouge_l_f1(ref_tokens: List[str], cand_tokens: List[str]) -> float:
-    """ROUGE-L F1（基于词级 LCS）。任一为空且另一非空则返回 0；二者皆空返回 1。"""
+    """ROUGE-L F1 based on word-level LCS. If one side is empty and the other non-empty, return 0; if both are empty, return 1."""
     m, n = len(ref_tokens), len(cand_tokens)
     if m == 0 and n == 0:
         return 1.0
@@ -733,7 +733,7 @@ def _d4_answer_retrieval_features(
     k: int,
     max_k: int,
 ) -> Tuple[float, float, float]:
-    """Phase D4：answer_changed、连续同答案步数（归一化）、检索边际新颖度（1−ROUGE-L）。"""
+    """Phase D4: answer_changed, normalized same-answer streak, and retrieval marginal novelty (1-ROUGE-L)."""
     step_k = steps_by_k.get(k)
     prev_step = steps_by_k.get(k - 1) if k > 1 else None
     ans_k = _canonical_answer_text(step_k.get("current_answer", "") if step_k else "")
@@ -778,7 +778,7 @@ def _p2_history_stability_features(
     k: int,
     max_k: int,
 ) -> Tuple[float, float, float, float, float, float, float, float, float]:
-    """P2：只依赖现有轨迹缓存的稳定性/重写/overlap/history-best 代理。"""
+    """P2 proxies for stability, rewrite, overlap, and history-best signals using existing trajectory caches only."""
     step_k = steps_by_k.get(k) or {}
     ans_k = _canonical_answer_text(step_k.get("current_answer", ""))
     q_k = str(step_k.get("retrieval_query", "") or "").strip().lower()
@@ -860,7 +860,7 @@ def _lite_shallow_row_for_step(
     steps_by_k: Dict[int, Dict[str, Any]],
     max_total_cost: float,
 ) -> np.ndarray:
-    """Lite 浅层：步归一化、检索分、廉价日志与词面特征；不含 NLI/熵/ROUGE 边际新颖度等。"""
+    """Lite shallow features: normalized step, retrieval score, cheap logs and lexical features; excludes NLI, entropy, and ROUGE marginal novelty."""
     prev = steps_by_k.get(k - 1) if k > 1 else None
     prev_rs = float((prev or {}).get("retrieval_score", 0.0) or 0.0)
     cur_rs = float(step.get("retrieval_score", 0.0) or 0.0)
@@ -1034,7 +1034,7 @@ def _build_xyw(
             total_steps += 1
             k = int(step.get("step", 0))
             if k <= 0 or k >= cfg.max_k:
-                # 最后一步固定 Stop，不参与学习。
+                # The final step is fixed Stop and is not used for training.
                 continue
             if k not in step_targets:
                 n_missing_label += 1
@@ -1071,7 +1071,7 @@ def _build_xyw(
             if cfg.probe_target == "binary":
                 target_val = action_label
             else:
-                # 回归 Oracle 的 expected_continue_val（连续目标）；缺失时回退当前步 F1。
+                # Regress the Oracle expected_continue_val as a continuous target; fall back to current-step F1 if missing.
                 target_val = float(target.get("expected_continue_val", step.get("f1", 0.0)) or 0.0)
                 target_val = float(max(0.0, min(1.0, target_val)))
             xs_rows.append(shallow)
@@ -1080,13 +1080,13 @@ def _build_xyw(
             w_vals.append(weight)
 
     if not xs_rows:
-        raise RuntimeError("可训练样本为空，请确认 Stage1 轨迹与 Oracle 标签是否完整。")
+        raise RuntimeError("No trainable samples; check that Stage 1 trajectories and Oracle labels are complete.")
 
     n_supervised = max(1, supervised_steps)
     if hidden_dim > 0 and n_missing_hidden / n_supervised > 0.05:
         LOGGER.warning(
-            "超过 5%% 的监督步缺失 Hidden States（missing_hidden_steps=%d / supervised_steps=%d），"
-            "请检查 Stage 1 的 hidden_states 缓存是否完整。",
+            "More than 5%% of supervised steps are missing hidden states (missing_hidden_steps=%d / supervised_steps=%d);"
+            "check whether the Stage 1 hidden_states cache is complete.",
             n_missing_hidden,
             supervised_steps,
         )
@@ -1115,7 +1115,7 @@ def _build_gru_trajectory_entries(
     hidden_dim: int,
     cfg: Stage2Config,
 ) -> List[Dict[str, Any]]:
-    """每条轨迹一条序列：k=1..max_k−1 且轨迹中存在该步；监督位由 mask 标出（含 margin 过滤）。"""
+    """One sequence per trajectory: k=1..max_k-1 when the step exists; supervised positions are marked by mask, including margin filtering."""
     zero_hidden = np.zeros((hidden_dim,), dtype=np.float32)
     m_floor = float(cfg.train_margin_min_abs)
     out: List[Dict[str, Any]] = []
@@ -1307,7 +1307,7 @@ def _train_probe_gru(
     hidden_dim: int,
 ) -> Tuple[nn.Module, Dict[str, Any], StandardScaler, str]:
     if not train_entries:
-        raise RuntimeError("GRU：train 轨迹序列为空。")
+        raise RuntimeError("GRU: train trajectory sequences are empty.")
     scaler = StandardScaler()
     scaler.fit(np.vstack([e["xs"] for e in train_entries]).astype(np.float32))
 
@@ -1368,7 +1368,7 @@ def _train_probe_gru(
     )
     objective = str(cfg.probe_target)
     if objective not in {"binary", "f1"}:
-        raise ValueError(f"不支持的 probe_target={objective!r}")
+        raise ValueError(f"Unsupported probe_target={objective!r}")
 
     best_state: Optional[Dict[str, torch.Tensor]] = None
     best_dev_loss = float("inf")
@@ -1433,7 +1433,7 @@ def _train_probe_gru(
                 break
 
     if best_state is None:
-        raise RuntimeError("GRU 训练失败：未得到有效模型状态。")
+        raise RuntimeError("GRU training failed: no valid model state was obtained.")
     model.load_state_dict(best_state)
 
     train_info: Dict[str, Any] = {
@@ -1463,7 +1463,7 @@ def _log_stop_continue_balance(split_name: str, y: np.ndarray) -> None:
     n_cont = int((y > 0.5).sum())
     n_stop = n - n_cont
     LOGGER.info(
-        "%s 步级标签 stop/continue：stop=%.2f%% (%d), continue=%.2f%% (%d)",
+        "%s Step-level stop/continue labels: stop=%.2f%% (%d), continue=%.2f%% (%d)",
         split_name,
         100.0 * n_stop / n,
         n_stop,
@@ -1473,7 +1473,7 @@ def _log_stop_continue_balance(split_name: str, y: np.ndarray) -> None:
 
 
 def _adaptive_focal_alpha_pos(y_train: np.ndarray) -> float:
-    """Continue=1 为少数类时提高其在 focal 中的 α，使 alpha_t(label=1) > alpha_t(label=0)。"""
+    """When Continue=1 is the minority class, increase its focal alpha so alpha_t(label=1) > alpha_t(label=0)."""
     p_cont = float(np.mean(y_train)) if y_train.size else 0.5
     p_cont = min(max(p_cont, 1e-6), 1.0 - 1e-6)
     return float(min(0.95, max(0.05, 1.0 - p_cont)))
@@ -1487,7 +1487,7 @@ def _focal_weighted_bce_loss(
     gamma: float,
     alpha_pos: float,
 ) -> torch.Tensor:
-    """Focal + 样本权重：BCE 目标可为 label smoothing 后的软标签；focal 的 pt/α 仍用硬标签。"""
+    """Focal plus sample weights: the BCE target may be label-smoothed soft labels, while focal pt/alpha still use hard labels."""
     bce = F.binary_cross_entropy_with_logits(logits, y_for_bce, reduction="none")
     prob = torch.sigmoid(logits)
     pt = torch.where(y_hard >= 0.5, prob, 1.0 - prob)
@@ -1632,7 +1632,7 @@ def _train_probe(
         ).to(device)
         arch = "mlp_v2"
         LOGGER.info(
-            "ProbeMLP_v2：hidden_dim=%d, shallow_in=%d, compress=%d, fuse=%d, hidden_residual=%s（浅层 StandardScaler，hidden 用 LayerNorm）。",
+            "ProbeMLP_v2: hidden_dim=%d, shallow_in=%d, compress=%d, fuse=%d, hidden_residual=%s (shallow uses StandardScaler, hidden uses LayerNorm).",
             hd,
             shallow_in,
             cfg.compress_dim,
@@ -1664,7 +1664,7 @@ def _train_probe(
     ls_eps = float(cfg.label_smoothing)
     objective = str(cfg.probe_target)
     if objective not in {"binary", "f1"}:
-        raise ValueError(f"不支持的 probe_target={objective!r}")
+        raise ValueError(f"Unsupported probe_target={objective!r}")
 
     best_state: Optional[Dict[str, torch.Tensor]] = None
     best_dev_loss = float("inf")
@@ -1736,7 +1736,7 @@ def _train_probe(
                 break
 
     if best_state is None:
-        raise RuntimeError("Probe 训练失败：未得到有效模型状态。")
+        raise RuntimeError("Probe training failed: no valid model state was obtained.")
 
     model.load_state_dict(best_state)
 
@@ -1801,7 +1801,7 @@ def _precompute_probe_probs_from_map(
     scaler: StandardScaler,
     cfg: Stage2Config,
 ) -> Dict[Tuple[str, int], float]:
-    """对 step_feature_map 中所有步特征批量标准化并推理，避免逐步 CPU/GPU 往返。"""
+    """Batch-standardize and infer all step features in step_feature_map to avoid per-step CPU/GPU round trips."""
     if not step_feature_map:
         return {}
     device = next(model.parameters()).device
@@ -1830,7 +1830,7 @@ def _precompute_probe_probs_autoreg_mlp(
     model: nn.Module,
     scaler: StandardScaler,
 ) -> Dict[Tuple[str, int], float]:
-    """序列浅层聚合：按轨迹时间序用前几步 pred 填 SEQ_AGG 三维后再推理。"""
+    """Sequence shallow aggregation: fill the three SEQ_AGG dimensions from earlier predictions in trajectory order before inference."""
     device = next(model.parameters()).device
     model.eval()
     sdim = int(scaler.n_features_in_)
@@ -1886,7 +1886,7 @@ def _build_autoreg_step_feature_map(
     model: nn.Module,
     scaler: StandardScaler,
 ) -> Dict[Tuple[str, int], np.ndarray]:
-    """与 autoreg 推理一致：浅层 20+3 维拼接 hidden，供 Stage3 取 shallow 子向量。"""
+    """Consistent with autoregressive inference: concatenate 20+3 shallow dimensions with hidden states so Stage 3 can extract the shallow subvector."""
     sdim = int(scaler.n_features_in_)
     dual = isinstance(model, ProbeMLP_v2)
     zero_hidden = np.zeros((hidden_dim,), dtype=np.float32)
@@ -2138,7 +2138,7 @@ def _global_weitzman_avg_steps(
     eval_trajectories: List[Dict[str, Any]],
     cfg: Stage2Config,
 ) -> float:
-    """用 train 上估计的保留值，在 eval 上跑 Global-Weitzman，返回平均停止步数。"""
+    """Run Global-Weitzman on eval using reservations estimated on train and return average stopping steps. This is a structural reference, not a deployable policy."""
     if not eval_trajectories:
         return float("nan")
     reservation_values = compute_all_reservation_values(
@@ -2160,10 +2160,10 @@ def _pick_best_threshold(
     gw_dev_avg_steps_precomputed: Optional[float] = None,
 ) -> Tuple[float, Dict[str, Any], Dict[str, Any]]:
     """
-    Phase C：在 dev 上
-    1) 以 GW 平均步数为锚：仅考虑 avg_steps ≤ gw_dev_steps × threshold_gw_steps_cap_mult 的阈值（无可行则回退全体候选）；
-    2) 对每个 λ ∈ threshold_pareto_lambdas，在可行集内最大化 F1 − λ * normalized_cost（成本在候选阈值间 min-max 归一化）；
-    3) 在四个 λ 各自得到的阈值中，选 dev F1 最高者（平手则更低 avg_cost）。
+    Phase C on dev:
+    1) Anchor on GW average steps: consider only thresholds with avg_steps <= gw_dev_steps * threshold_gw_steps_cap_mult; if none are feasible, fall back to all candidates.
+    2) For each lambda in threshold_pareto_lambdas, maximize F1 - lambda * normalized_cost over feasible candidates; cost is min-max normalized across candidate thresholds.
+    3) Among thresholds selected by the lambda grid, choose the one with highest dev F1, breaking ties by lower avg_cost.
     """
     candidates = [round(x, 3) for x in np.linspace(0.01, 0.99, 50)]
 
@@ -2196,8 +2196,8 @@ def _pick_best_threshold(
     ]
     if not feasible_idx:
         LOGGER.warning(
-            "Phase C：无阈值满足 Probe dev avg_steps ≤ GW_dev×%.3f（GW_steps=%.4f, cap=%.4f），"
-            "回退为不施加步数上界。",
+            "Phase C: no threshold satisfies Probe dev avg_steps <= GW_dev*%.3f (GW_steps=%.4f, cap=%.4f);"
+            "falling back to no step cap.",
             cap_mult,
             gw_dev_steps if not math.isnan(gw_dev_steps) else -1.0,
             step_cap if not math.isnan(step_cap) else -1.0,
@@ -2314,7 +2314,7 @@ def _pick_best_threshold(
 def _pick_max_f1_operating_point(
     sweep_rows: Sequence[Dict[str, Any]],
 ) -> Tuple[Optional[float], Optional[Dict[str, Any]]]:
-    """Appendix 补充：同一 checkpoint 下，dev 上按纯 F1 选全局阈值。"""
+    """Appendix supplement: under the same checkpoint, choose the global threshold on dev by pure F1."""
     global_rows = [r for r in sweep_rows if str(r.get("policy_type", "global")) == "global"]
     if not global_rows:
         return None, None
@@ -2625,7 +2625,7 @@ def _plot_dataset_pareto(
 
 
 def run_dataset_stage2(cfg: Stage2Config, dataset: str) -> Dict[str, Any]:
-    # rethreshold-only：必须先与 checkpoint 对齐浅层口径与序列开关，再构建 _build_xyw / feature_map
+    # rethreshold-only: align the shallow feature mode and sequence switches with the checkpoint before building _build_xyw / feature_map.
     rethreshold_ck_meta: Optional[Dict[str, Any]] = None
     if cfg.rethreshold_only:
         load_tag_pre = _checkpoint_tag_for_load(cfg)
@@ -2643,7 +2643,7 @@ def run_dataset_stage2(cfg: Stage2Config, dataset: str) -> Dict[str, Any]:
             elif bool((rethreshold_ck_meta or {}).get("seq_history_features", False)):
                 cfg = replace(cfg, seq_history_features=True, sequence_gru=False)
             LOGGER.info(
-                "%s rethreshold-only：预加载 checkpoint 对齐 probe_feature_mode=%s seq_hist=%s gru=%s",
+                "%s rethreshold-only: preloaded checkpoint alignment probe_feature_mode=%s seq_hist=%s gru=%s",
                 dataset,
                 cfg.probe_feature_mode,
                 bool(cfg.seq_history_features),
@@ -2651,7 +2651,7 @@ def run_dataset_stage2(cfg: Stage2Config, dataset: str) -> Dict[str, Any]:
             )
         else:
             LOGGER.warning(
-                "%s rethreshold-only：未找到 %s，浅层/序列配置沿用 CLI。",
+                "%s rethreshold-only: %s not found; using CLI shallow/sequence configuration.",
                 dataset,
                 ckpt_pre,
             )
@@ -2662,7 +2662,7 @@ def run_dataset_stage2(cfg: Stage2Config, dataset: str) -> Dict[str, Any]:
 
     if cfg.shallow_only:
         LOGGER.info(
-            "Shallow-Only 模式：不使用 hidden states，浅层维度=%d（probe_feature_mode=%s）。",
+            "Shallow-Only mode: hidden states are not used; shallow_dim=%d (probe_feature_mode=%s).",
             effective_shallow_dim(cfg),
             cfg.probe_feature_mode,
         )
@@ -2701,7 +2701,7 @@ def run_dataset_stage2(cfg: Stage2Config, dataset: str) -> Dict[str, Any]:
         n0 = int(train_stats.get("skipped_low_margin", 0))
         n1 = int(train_stats.get("trainable_examples", 0))
         LOGGER.info(
-            "%s 硬 margin 过滤：train_margin_min_abs=%.4f，丢弃步数=%d，保留可训练步数=%d",
+            "%s hard margin filter: train_margin_min_abs=%.4f, dropped_steps=%d, kept_trainable_steps=%d",
             dataset,
             tm,
             n0,
@@ -2712,7 +2712,7 @@ def run_dataset_stage2(cfg: Stage2Config, dataset: str) -> Dict[str, Any]:
         _log_stop_continue_balance(f"{dataset} dev", y_dev)
     else:
         LOGGER.info(
-            "%s F1 回归标签分布：train mean=%.4f std=%.4f | dev mean=%.4f std=%.4f",
+            "%s F1 regression label distribution: train mean=%.4f std=%.4f | dev mean=%.4f std=%.4f",
             dataset,
             float(np.mean(y_train)) if y_train.size else 0.0,
             float(np.std(y_train)) if y_train.size else 0.0,
@@ -2726,7 +2726,7 @@ def run_dataset_stage2(cfg: Stage2Config, dataset: str) -> Dict[str, Any]:
     ):
         ext_std = x_dev_s[:, 9:].std(axis=0)
         LOGGER.info(
-            "%s dev 浅层扩展维 std（Delta×7 + cum_ratio + D4×3 + P2 稳定性特征，StandardScaler 前）: %s",
+            "%s dev shallow-extension std before StandardScaler (Delta x7 + cum_ratio + D4 x3 + P2 stability features): %s",
             dataset,
             np.array2string(ext_std, precision=4, suppress_small=True),
         )
@@ -2755,14 +2755,14 @@ def run_dataset_stage2(cfg: Stage2Config, dataset: str) -> Dict[str, Any]:
             train_info["rethreshold_only"] = True
             train_info["loaded_checkpoint"] = str(ckpt_path)
         else:
-            LOGGER.warning("未找到 %s，train_info 仅含占位字段。", meta_load_path)
+            LOGGER.warning("%s not found; train_info contains placeholder fields only.", meta_load_path)
             train_info = {
                 "rethreshold_only": True,
                 "loaded_checkpoint": str(ckpt_path),
                 "note": "missing stage2_train_meta next to checkpoint",
             }
         LOGGER.info(
-            "%s rethreshold-only：已加载 %s（arch=%s），将用 cap_mult=%.3f 重选阈值。",
+            "%s rethreshold-only: loaded %s (arch=%s); reselecting threshold with cap_mult=%.3f.",
             dataset,
             ckpt_path,
             probe_arch,
@@ -2771,7 +2771,7 @@ def run_dataset_stage2(cfg: Stage2Config, dataset: str) -> Dict[str, Any]:
     else:
         if cfg.sequence_gru:
             if hidden_dim <= 0:
-                raise ValueError("sequence_gru 需要 Stage1 hidden states，请勿与 --shallow-only 同用。")
+                raise ValueError("sequence_gru requires Stage 1 hidden states; do not combine with --shallow-only.")
             train_entries = _build_gru_trajectory_entries(
                 train_traj, train_oracle_map, train_hidden, hidden_dim, cfg
             )
@@ -2859,7 +2859,7 @@ def run_dataset_stage2(cfg: Stage2Config, dataset: str) -> Dict[str, Any]:
             deployed_policy_type = "per_step"
             best_dev_row = step_row
     LOGGER.info(
-        "%s Phase C 阈值：GW_dev_avg_steps=%s cap_mult=%.3f chosen_λ=%s policy=%s threshold=%s dev_f1=%.4f dev_steps=%.3f",
+        "%s Phase C threshold: GW_dev_avg_steps=%s cap_mult=%.3f chosen_lambda=%s policy=%s threshold=%s dev_f1=%.4f dev_steps=%.3f",
         dataset,
         threshold_diag.get("gw_dev_avg_steps"),
         float(cfg.threshold_gw_steps_cap_mult),
@@ -3013,7 +3013,7 @@ def run_dataset_stage2(cfg: Stage2Config, dataset: str) -> Dict[str, Any]:
             "model_state_dict": model.state_dict(),
             "probe_arch": probe_arch,
             "input_dim": int(sdim_ckpt + hidden_dim),
-            # 与历史 checkpoint 兼容：浅层 ProbeMLP 的塔宽；mlp_v2 时见 fuse_dim / compress_dim。
+            # Compatibility with legacy checkpoints: tower width for shallow ProbeMLP; for mlp_v2 use fuse_dim / compress_dim.
             "hidden_dim": int(cfg.hidden_dim),
             "mlp_hidden_dim": int(cfg.hidden_dim),
             "compress_dim": int(cfg.compress_dim) if compress_ckpt else None,
@@ -3118,7 +3118,7 @@ def run_dataset_stage2(cfg: Stage2Config, dataset: str) -> Dict[str, Any]:
 
 
 def _artifact_href_for_doc(out_md: Path, artifact_str: str, repo_root: Path) -> str:
-    """Markdown 写在 docs/ 下时，把仓库内路径转成相对该 .md 文件的路径。"""
+    """When Markdown is written under docs/, convert repo-internal paths to be relative to that .md file."""
     ap = Path(artifact_str)
     full = ap.resolve() if ap.is_absolute() else (repo_root / ap).resolve()
     return os.path.relpath(str(full), start=str(out_md.parent.resolve()))
@@ -3254,32 +3254,32 @@ def parse_args() -> argparse.Namespace:
         type=str,
         choices=("fixed", "token", "latency"),
         default="fixed",
-        help="与 Stage1 一致的成本口径（用于 Oracle 标签和评估成本）。",
+        help="Cost convention aligned with Stage 1, used for Oracle labels and evaluation cost.",
     )
     parser.add_argument(
         "--hidden-state-key",
         type=str,
         choices=("last_token", "mean_pool", "last_mean_blend"),
         default="last_token",
-        help="从 Stage1 的 .npz 取 hidden：last_token / mean_pool / last_mean_blend（0.5*last+0.5*mean）。",
+        help="Hidden extraction from Stage 1 .npz: last_token / mean_pool / last_mean_blend (0.5*last + 0.5*mean).",
     )
     parser.add_argument(
         "--hidden-branch-residual",
         action="store_true",
-        help="ProbeMLP_v2：hidden 分支在 GELU 后加 compress_dim 残差 Linear（z+Linear(z)）。",
+        help="ProbeMLP_v2: add a compress_dim residual Linear in the hidden branch after GELU (z + Linear(z)).",
     )
-    parser.add_argument("--hidden-dim", type=int, default=256, help="浅层单塔 ProbeMLP 的隐层宽度。")
+    parser.add_argument("--hidden-dim", type=int, default=256, help="Hidden width for the shallow single-tower ProbeMLP.")
     parser.add_argument(
         "--compress-dim",
         type=int,
         default=64,
-        help="ProbeMLP_v2：hidden 压缩维度（默认与 plan 一致）。",
+        help="ProbeMLP_v2 hidden compression dimension; default matches the plan.",
     )
     parser.add_argument(
         "--fuse-dim",
         type=int,
         default=128,
-        help="ProbeMLP_v2：融合分类头宽度。",
+        help="ProbeMLP_v2 fusion classification-head width.",
     )
     parser.add_argument("--dropout", type=float, default=0.30)
     parser.add_argument("--learning-rate", type=float, default=3e-4)
@@ -3291,132 +3291,132 @@ def parse_args() -> argparse.Namespace:
         "--warmup-epochs",
         type=int,
         default=5,
-        help="线性 warmup 轮数：lr 从 learning_rate/10 线性升至 learning_rate；之后 CosineAnnealingLR（T_max=epochs−warmup）。",
+        help="Linear warmup epochs: lr rises from learning_rate/10 to learning_rate, then CosineAnnealingLR with T_max=epochs-warmup.",
     )
     parser.add_argument(
         "--grad-clip-norm",
         type=float,
         default=1.0,
-        help="训练步梯度裁剪阈值（L2）；0 表示关闭。",
+        help="Training-step gradient clipping threshold (L2); 0 disables clipping.",
     )
     parser.add_argument(
         "--margin-weight-floor",
         type=float,
         default=0.1,
-        help="margin 加权 BCE 的最小样本权重。",
+        help="Minimum sample weight for margin-weighted BCE.",
     )
     parser.add_argument(
         "--train-margin-min-abs",
         type=float,
         default=0.0,
-        help="训练集硬过滤：仅保留 |Oracle margin|≥该阈值的步；0 关闭。dev/test 不过滤。",
+        help="Training-set hard filter: keep only steps with |Oracle margin| >= this threshold; 0 disables. Dev/test are not filtered.",
     )
     parser.add_argument(
         "--focal-gamma",
         type=float,
         default=2.0,
-        help="Focal BCE 的 γ；0 等价于退化为加权 BCE（仍含 α 项）。",
+        help="Gamma for Focal BCE; 0 degenerates to weighted BCE while retaining the alpha term.",
     )
     parser.add_argument(
         "--focal-alpha",
         type=float,
         default=None,
-        help="Focal 中正类（Continue=1）的 α；省略则按训练集 Continue 比例自适应。",
+        help="Alpha for the positive class (Continue=1) in Focal BCE; omit to adapt from the train Continue ratio.",
     )
     parser.add_argument(
         "--label-smoothing",
         type=float,
         default=0.05,
-        help="训练步 BCE 目标的 label smoothing ε（0 关闭）。",
+        help="Label-smoothing epsilon for the training-step BCE target; 0 disables it.",
     )
     parser.add_argument(
         "--probe-target",
         type=str,
         choices=("binary", "f1"),
         default=None,
-        help="Probe 目标：binary / f1。省略时：无 --per-dataset-optimal 则默认为 binary；"
-        "有 --per-dataset-optimal 则按 PER_DATASET_OPTIMAL 表 per-dataset（当前三数据集均为 binary）。"
-        "显式传入时三数据集统一为该目标（用于对照消融，如 --probe-target f1 复现全 f1 基线）。",
+        help="Probe target: binary / f1. If omitted, defaults to binary unless --per-dataset-optimal is used;"
+        "with --per-dataset-optimal, use PER_DATASET_OPTIMAL per dataset; currently all three datasets use binary."
+        "If passed explicitly, all datasets use that target, for comparison ablations such as --probe-target f1 for the all-F1 baseline.",
     )
     parser.add_argument(
         "--gw-steps-cap-mult",
         type=float,
         default=1.05,
-        help="Phase C：dev 上调阈值时 Probe avg_steps 相对 GW(dev) 平均步数的上界倍数（默认 1.05）。",
+        help="Phase C: upper-bound multiplier for Probe avg_steps relative to GW(dev) avg_steps when tuning thresholds on dev; default 1.05.",
     )
     parser.add_argument(
         "--pareto-lambdas",
         type=str,
         default="0.1,0.3,0.5,1.0",
-        help="Phase C：F1−λ·归一化成本的 λ 网格（逗号分隔）。",
+        help="Phase C lambda grid for F1-lambda*normalized_cost; comma-separated.",
     )
     parser.add_argument(
         "--disable-step-threshold-refine",
         action="store_true",
-        help="关闭 P1 的逐步阈值 refinement；默认开启，但只有在 dev 上确实改进 cost-aware 目标时才接管。",
+        help="Disable P1 per-step threshold refinement. It is enabled by default, but takes over only when it improves the dev cost-aware objective.",
     )
     parser.add_argument(
         "--step-threshold-refine-passes",
         type=int,
         default=3,
-        help="P1：逐步阈值坐标搜索的最大轮数。",
+        help="P1: maximum rounds of per-step threshold coordinate search.",
     )
     parser.add_argument(
         "--artifact-suffix",
         type=str,
         default="",
-        help="写入 probe 表 / checkpoint / meta 时的文件名后缀（避免并行或多配置覆盖）。",
+        help="Filename suffix for probe tables, checkpoints, and metadata to avoid overwrites in parallel or multi-config runs.",
     )
     parser.add_argument(
         "--load-artifact-suffix",
         type=str,
         default="",
-        help="仅在 --rethreshold-only 下生效：checkpoint 加载后缀。优先级："
-        "--load-artifact-suffix > --artifact-suffix > 空后缀（历史默认 probe_mlp*.pt）。",
+        help="Only used with --rethreshold-only: checkpoint loading suffix. Priority:"
+        "--load-artifact-suffix > --artifact-suffix > empty suffix (legacy default probe_mlp*.pt).",
     )
     parser.add_argument(
         "--rethreshold-only",
         action="store_true",
-        help="不训练：从 artifacts/probe/<ds>/probe_mlp{tag}.pt 加载权重（tag 由"
-        " --load-artifact-suffix / --artifact-suffix 决定；shallow 自动附加 _shallow），"
-        "仅用当前 --gw-steps-cap-mult 等在 dev 上重选阈值并评估 test。输出文件名仍受 --artifact-suffix 影响。",
+        help="Do not train: load weights from artifacts/probe/<ds>/probe_mlp{tag}.pt, where tag is determined by"
+        " --load-artifact-suffix / --artifact-suffix; shallow automatically appends _shallow,"
+        "then reselect thresholds on dev with the current --gw-steps-cap-mult and evaluate test. Output filenames still follow --artifact-suffix.",
     )
     parser.add_argument("--root-dir", type=str, default=".")
     parser.add_argument(
         "--shallow-only",
         action="store_true",
-        help="仅使用浅层特征（含 Delta）训练 Probe，不使用 Stage1 的 hidden states（w/o Deep Features 对照）。",
+        help="Train Probe using only shallow features, including deltas, without Stage 1 hidden states (w/o Deep Features comparison).",
     )
     parser.add_argument(
         "--per-dataset-optimal",
         action="store_true",
-        help="按消融结论为每个数据集单独设置 compress_dim、train_margin_min_abs 与 probe_target（覆盖 "
+        help="Set compress_dim, train_margin_min_abs, and probe_target per dataset from ablation conclusions, overriding "
         "--compress-dim / --train-margin-min-abs / --probe-target）：hotpotqa→256/0+binary；"
-        "musique→256/0+binary；2wiki→64/0.02+binary（2026-04-11 修正：三数据集均为 binary）。"
-        "详见 docs/plan-04-10.md §二.2。",
+        "musique->256/0+binary; 2wiki->64/0.02+binary (2026-04-11 correction: all three datasets use binary)."
+        "See docs/plan-04-10.md Section 2.2.",
     )
     parser.add_argument(
         "--seq-history-features",
         action="store_true",
-        help="plan §二.3A：浅层拼接 oracle teacher 历史标量三维；dev/test 自回归用 pred 填维（需 MLP 探针，勿与 --sequence-gru 同开）。",
+        help="Plan Section 2.3A: append three oracle-teacher history scalars to shallow features; dev/test fill them autoregressively from predictions. Requires MLP probe; do not combine with --sequence-gru.",
     )
     parser.add_argument(
         "--sequence-gru",
         action="store_true",
-        help="plan §二.3B：轨迹级 GRU 探针（勿与 --seq-history-features 同开；需要 hidden states）。",
+        help="Plan Section 2.3B: trajectory-level GRU probe; do not combine with --seq-history-features; requires hidden states.",
     )
     parser.add_argument(
         "--gru-hidden-dim",
         type=int,
         default=128,
-        help="ProbeSequenceGRU 隐状态维度。",
+        help="ProbeSequenceGRU hidden-state dimension.",
     )
     parser.add_argument(
         "--probe-feature-mode",
         type=str,
         choices=("full", "lite"),
         default="full",
-        help="浅层特征：full=31 维（历史默认）；lite=15 维部署口径（无 NLI/熵/自洽/ROUGE 边际新颖度等）。",
+        help="Shallow features: full=31 dimensions (legacy default); lite=15 deployable dimensions without NLI, entropy, self-consistency, or ROUGE marginal novelty.",
     )
     return parser.parse_args()
 
@@ -3429,15 +3429,15 @@ def main() -> None:
     allowed = {"hotpotqa", "musique", "2wiki"}
     unknown = [d for d in datasets if d not in allowed]
     if unknown:
-        raise ValueError(f"不支持的数据集：{unknown}，只支持 {sorted(allowed)}")
+        raise ValueError(f"Unsupported dataset: {unknown}; allowed values are {sorted(allowed)}")
 
     pl_parts = [p.strip() for p in str(args.pareto_lambdas).split(",") if p.strip()]
     pareto_lambdas: Tuple[float, ...] = tuple(float(x) for x in pl_parts) if pl_parts else (0.1, 0.3, 0.5, 1.0)
 
     if bool(args.seq_history_features) and bool(args.sequence_gru):
-        raise ValueError("不能同时指定 --seq-history-features 与 --sequence-gru。")
+        raise ValueError("Cannot specify --seq-history-features and --sequence-gru together.")
     if bool(args.sequence_gru) and bool(args.shallow_only):
-        raise ValueError("--sequence-gru 需要 Stage1 hidden，请勿与 --shallow-only 同用。")
+        raise ValueError("--sequence-gru requires Stage 1 hidden states; do not combine with --shallow-only.")
 
     cfg = Stage2Config(
         seed=args.seed,
@@ -3488,15 +3488,15 @@ def main() -> None:
         if bool(args.per_dataset_optimal):
             if ds not in PER_DATASET_OPTIMAL:
                 raise ValueError(
-                    f"--per-dataset-optimal 暂无 {ds!r} 的条目，当前仅支持 "
+                    f"--per-dataset-optimal has no entry for {ds!r}; currently supported: "
                     f"{sorted(PER_DATASET_OPTIMAL)}"
                 )
             cd, tm, ptab, hbr = PER_DATASET_OPTIMAL[ds]
             ptab_s = str(ptab)
             if ptab_s not in {"binary", "f1"}:
-                raise ValueError(f"PER_DATASET_OPTIMAL[{ds!r}] probe_target 非法：{ptab_s!r}")
+                raise ValueError(f"Invalid PER_DATASET_OPTIMAL[{ds!r}] probe_target: {ptab_s!r}")
             if args.probe_target is not None:
-                # 显式 --probe-target：全数据集统一（用于复现「全 binary」类消融）
+                # Explicit --probe-target: use the same target for all datasets, e.g. to reproduce all-binary ablations.
                 run_cfg = replace(
                     cfg,
                     compress_dim=int(cd),

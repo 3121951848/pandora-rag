@@ -1,9 +1,9 @@
 """
-Phase D5：仅评估 Deployable-GW（train 上用 self_consistency 步间增益估 r_k*，test 上按代理停止；汇报真实 F1/EM）。
+Phase D5: evaluate Deployable-GW only; estimate r_k* from train self_consistency step gains, stop on test by proxy, and report realized F1/EM.
 
-无需重训 Probe。产出：results/stage2_deployable_gw.json（可选与现有 stage2_probe_table_*.csv 中的 Probe / Global-Weitzman 对照）。
+No Probe retraining required. Output: results/stage2_deployable_gw.json, optionally compared with Probe / Global-Weitzman rows in existing stage2_probe_table_*.csv files.
 
-用法：
+Usage:
   python -m stage2.run_deployable_gw_eval --datasets hotpotqa,musique,2wiki
 """
 
@@ -83,7 +83,7 @@ def _read_probe_gw_from_table(results_dir: Path, dataset: str, suffix: str) -> D
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    parser = argparse.ArgumentParser(description="Deployable-GW 快速评估（不重训 Probe）")
+    parser = argparse.ArgumentParser(description="Quick Deployable-GW evaluation without retraining Probe.")
     parser.add_argument("--datasets", type=str, default="hotpotqa,musique,2wiki")
     parser.add_argument("--root-dir", type=str, default=".")
     parser.add_argument("--max-k", type=int, default=5)
@@ -98,13 +98,13 @@ def main() -> None:
         "--quality-key",
         type=str,
         default="self_consistency",
-        help="部署可见的代理质量字段（默认 self_consistency）",
+        help="Deployable proxy-quality field; default self_consistency.",
     )
     parser.add_argument(
         "--artifact-suffix",
         type=str,
         default="",
-        help="与 run_stage2 --artifact-suffix 一致，用于读取对照表文件名",
+        help="Match run_stage2 --artifact-suffix for reading comparison table filenames.",
     )
     parser.add_argument("--out-json", type=str, default="results/stage2_deployable_gw.json")
     args = parser.parse_args()
@@ -152,7 +152,7 @@ def main() -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(bundle, f, indent=2, ensure_ascii=False)
-    LOGGER.info("已写入 %s", out_path)
+    LOGGER.info("Wrote %s", out_path)
 
 
 if __name__ == "__main__":

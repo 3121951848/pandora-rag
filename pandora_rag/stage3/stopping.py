@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 """
-停止策略仿真：Probe / E-value 门控 / Conformal 门控 / 分布漂移。
+Stopping-policy simulation: Probe / E-value gating / conformal gating / distribution shift.
 
-依赖 ``pretest.utils.weitzman.trajectory_cumulative_cost`` 仅用于汇总成本。
-所有仿真函数返回统一的 ``List[Dict]`` 行格式 + 可选的 wealth trace。
+Uses ``pretest.utils.weitzman.trajectory_cumulative_cost`` only for cost summaries.
+All simulation functions return a unified ``List[Dict]`` row format plus an optional wealth trace.
 """
 
 import math
@@ -28,7 +28,7 @@ from stage3.quality_model import predict_success_prob
 
 
 # ---------------------------------------------------------------------------
-# 工具
+# Utilities
 # ---------------------------------------------------------------------------
 
 def _sorted_steps(traj: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -70,7 +70,7 @@ def _finalize_row(
 
 
 # ---------------------------------------------------------------------------
-# Probe-only baseline（无门控）
+# Probe-only baseline (no gating)
 # ---------------------------------------------------------------------------
 
 def probe_stop_shallow_and_phat(
@@ -82,7 +82,7 @@ def probe_stop_shallow_and_phat(
     cfg: Any,
     probe_threshold: float,
 ) -> Tuple[np.ndarray, float, Dict[str, Any]]:
-    """探针在 dev/calib 上的「自然停止」步，用于阈值校准。"""
+    """Probe natural stopping step on dev/calib, used for threshold calibration."""
     sample_id = str(traj.get("id", ""))
     steps = _sorted_steps(traj)
     if not steps:
@@ -112,7 +112,7 @@ def probe_stop_shallow_and_phat(
 
 
 # ---------------------------------------------------------------------------
-# E-value 门控 — 结果感知型（推荐）
+# E-value gating - outcome-aware (recommended)
 # ---------------------------------------------------------------------------
 
 def _pick_outcome_aware_stop(
@@ -131,12 +131,12 @@ def _pick_outcome_aware_stop(
     ignore_exceeded_cap: bool = False,
 ) -> Dict[str, Any]:
     """
-    在给定 E-wealth tracker 状态下选择停止步（与 simulate_evalue_outcome_aware 主循环一致）。
+    Choose a stopping step under the current E-wealth tracker state, consistent with the simulate_evalue_outcome_aware main loop.
 
     force_min_step:
-        >0 时，Probe 在步 k < force_min_step 处即使想停也会被强制继续（用于 cap 后「提高检索预算」）。
+        >0 forces continuation when the Probe wants to stop at k < force_min_step; used for post-cap retrieval-budget increases.
     ignore_exceeded_cap:
-        True 时不因 exceeded_cap 而强制继续（仅用于 cap 后 raise_budget 干预；主实验须为 False）。
+        If True, do not force continuation because of exceeded_cap; only for post-cap raise_budget interventions. Main experiments should keep this False.
     """
     chosen = steps[-1]
     stopped_early = False
@@ -187,7 +187,7 @@ def _pick_fixed_k_step(
     k_fixed: int,
     max_k: int,
 ) -> Dict[str, Any]:
-    """cap 后保守策略：固定停在 k_fixed（不超过 max_k 与轨迹可用步）。"""
+    """Post-cap conservative policy: stop at fixed k_fixed, bounded by max_k and available trajectory steps."""
     k_eff = max(1, min(int(k_fixed), int(max_k)))
     by_k = {int(s.get("step", 0)): s for s in steps}
     if k_eff in by_k:
@@ -216,20 +216,20 @@ def simulate_evalue_outcome_aware(
     intervention_fixed_k: int = 0,
 ) -> Tuple[List[Dict[str, Any]], List[float]]:
     """
-    结果感知型 E-value 门控：
+    Outcome-aware E-value gating:
 
-    1. Probe 建议停止时，计算 p_hat
-    2. 若 p_hat < quality_bar → 强制继续（质量预测不达标）
-    3. 若允许停止 → 观测真实 F1 → 用 outcome_aware_multiplier 更新 wealth
-    4. 当 wealth 接近 1/α → 下一次停止前会更保守（wealth 越高说明累积错误越多）
+    1. When the Probe proposes stopping, compute p_hat.
+    2. If p_hat < quality_bar, force continuation because predicted quality is below the bar.
+    3. If stopping is allowed, observe realized F1 and update wealth with outcome_aware_multiplier.
+    4. When wealth approaches 1/alpha, become more conservative before the next stop; higher wealth indicates more accumulated errors.
 
-    每个样本处理完（无论是否提前停止）都会更新 wealth。
+    Wealth is updated after each sample, whether or not it stops early.
 
-    post_cap_intervention（检测后干预，在进入样本前 wealth ≥ 1/α 时触发）：
-    - none: 与主实验一致
-    - abstain: 拒答该样本，不观测结果、不更新 E-wealth（部署上可理解为不输出答案）
-    - raise_budget: 强制至少检索 intervention_min_steps 步再允许 Probe 停止（默认应用方传入 cfg.max_k）
-    - fixed_k: 忽略 Probe 早停，直接采用固定步 intervention_fixed_k 上的答案（默认应用方传入 cfg.max_k）
+    post_cap_intervention: post-detection intervention triggered before a sample when wealth >= 1/alpha.
+    - none: same as the main experiment
+    - abstain: abstain on this sample, do not observe its outcome, and do not update E-wealth; operationally this means no answer is emitted.
+    - raise_budget: force at least intervention_min_steps retrieval steps before allowing Probe to stop; callers default to cfg.max_k.
+    - fixed_k: ignore Probe early stopping and use the answer at fixed step intervention_fixed_k; callers default to cfg.max_k.
     """
     tracker = EWealthTracker(alpha=float(alpha))
     rows: List[Dict[str, Any]] = []
@@ -316,7 +316,7 @@ def simulate_evalue_outcome_aware(
 
 
 # ---------------------------------------------------------------------------
-# E-value 门控 — 原版 indicator（对照基线）
+# E-value gating - original indicator baseline
 # ---------------------------------------------------------------------------
 
 def simulate_evalue_gated_stops(
@@ -332,8 +332,8 @@ def simulate_evalue_gated_stops(
     quality_bar: float,
 ) -> Tuple[List[Dict[str, Any]], List[float]]:
     """
-    原版 indicator betting（保留做对照）：
-    Probe 要求停止时，若 E-wealth * multiplier 会突破 1/α 则强制继续。
+    Original indicator betting, kept as a comparison:
+    When Probe requests stopping, force continuation if E-wealth * multiplier would cross 1/alpha.
     """
     tracker = EWealthTracker(alpha=float(alpha))
     rows: List[Dict[str, Any]] = []
@@ -394,7 +394,7 @@ def simulate_evalue_gated_stops(
 
 
 # ---------------------------------------------------------------------------
-# Conformal (split) 门控
+# Conformal (split) gating
 # ---------------------------------------------------------------------------
 
 def simulate_conformal_phat_gate(
@@ -409,8 +409,8 @@ def simulate_conformal_phat_gate(
     min_phat: float,
 ) -> List[Dict[str, Any]]:
     """
-    Split 型门控：Probe 想停时，额外要求 p_hat(F1≥γ) ≥ min_phat。
-    min_phat 在 Calib 上按 (1-α) 分位校准。无跨样本 wealth。
+    Split-style gating: when Probe wants to stop, additionally require p_hat(F1>=gamma) >= min_phat.
+    min_phat is calibrated on Calib at the (1-alpha) quantile. There is no cross-sample wealth.
     """
     rows: List[Dict[str, Any]] = []
     mp = float(min_phat)
@@ -447,7 +447,7 @@ def simulate_conformal_phat_gate(
 
 
 def conformal_min_phat_threshold(phat_stop: np.ndarray, alpha: float) -> float:
-    """Calib 上 probe 停止处的 p_hat 的保守下分位。"""
+    """Conservative lower quantile of p_hat at probe stopping points on Calib."""
     p = np.sort(np.asarray(phat_stop, dtype=np.float64).reshape(-1))
     n = int(p.size)
     if n == 0:
@@ -458,7 +458,7 @@ def conformal_min_phat_threshold(phat_stop: np.ndarray, alpha: float) -> float:
 
 
 # ---------------------------------------------------------------------------
-# 分布漂移序列构造
+# Distribution-shift sequence construction
 # ---------------------------------------------------------------------------
 
 def build_shift_ordering(
@@ -470,12 +470,12 @@ def build_shift_ordering(
     rng_seed: int = 42,
 ) -> List[int]:
     """
-    构造漂移测试序列的样本排列。
+    Construct a sample ordering for shifted test streams.
 
-    - none:    随机排列（基准）
-    - sudden:  前 fraction 按原序随机；后 (1-fraction) 全换成最难样本
-    - gradual: 按 shift_sort_key 升序排列（从易到难，模拟逐渐恶化）
-    - periodic: 交替排列 easy/hard batch（周期=10）
+    - none:    random ordering (baseline)
+    - sudden:  first fraction is randomly ordered as the normal segment; the remaining segment contains the hardest samples
+    - gradual: sort by shift_sort_key ascending, easy to hard, to simulate gradual degradation
+    - periodic: alternate easy/hard batches with period 10
     """
     n = len(trajectories)
     rng = np.random.RandomState(rng_seed)
@@ -534,11 +534,11 @@ def build_shift_ordering(
 
 
 # ---------------------------------------------------------------------------
-# 错误标签 & 汇总
+# Error labels and summaries
 # ---------------------------------------------------------------------------
 
 def attach_error_labels(rows: Sequence[Dict[str, Any]], gamma: float) -> List[Dict[str, Any]]:
-    """为仅含 f1 的行补充 error = 1[f1 < γ]。"""
+    """Add error = 1[f1 < gamma] for rows that only contain f1."""
     g = float(gamma)
     out: List[Dict[str, Any]] = []
     for r in rows:

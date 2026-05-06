@@ -1,8 +1,8 @@
 """
-LLM 调用客户端。
-支持：
-  - OpenAI / 兼容 OpenAI 接口的任意后端（Ollama、vLLM 等）
-  - mock 模式（无 API Key 时，用简单抽取式答案模拟，方便离线 pipeline 测试）
+LLM client.
+Supports:
+  - OpenAI or any OpenAI-compatible backend such as Ollama or vLLM
+  - mock mode for offline pipeline tests when no API key is available, using a simple extractive answer simulator
 """
 import logging
 import math
@@ -23,23 +23,23 @@ from qa_shared.prompts import (
 logger = logging.getLogger(__name__)
 
 SELF_EVAL_PROMPT = """\
-你是答案质量评审器。请根据问题、上下文和候选答案，给出 1 到 5 的整数分数：
-- 1 = 明显错误或无关
-- 2 = 大概率错误
-- 3 = 部分正确/不完整
-- 4 = 基本正确
-- 5 = 高度正确且完整
+You are an answer-quality judge. Given the question, context, and candidate answer, return an integer score from 1 to 5:
+- 1 = clearly wrong or irrelevant
+- 2 = likely wrong
+- 3 = partially correct or incomplete
+- 4 = mostly correct
+- 5 = highly correct and complete
 
-只输出一个数字（1/2/3/4/5），不要输出其他文本。
+Output only one number (1/2/3/4/5), with no other text.
 
-问题：{question}
+Question: {question}
 
-已检索上下文：
+Retrieved context:
 {context}
 
-候选答案：{answer}
+Candidate answer: {answer}
 
-评分："""
+Score:"""
 
 
 class LLMClient:
@@ -53,23 +53,23 @@ class LLMClient:
 
         if key_missing and not use_local_compat:
             logger.warning(
-                "未检测到 API Key 且未配置 OPENAI_API_BASE，将使用 mock 模式（抽取式答案）。"
-                "使用云端 API 请在 .env 中设置 OPENAI_API_KEY；"
-                "使用本机 Ollama 请设置 OPENAI_API_BASE（如 http://localhost:11434/v1）。"
+                "No API key and no OPENAI_API_BASE detected; using mock mode with extractive answers."
+                "For cloud APIs, set OPENAI_API_KEY in .env; "
+                "for local Ollama, set OPENAI_API_BASE such as http://localhost:11434/v1."
             )
             self._mock = True
         else:
             try:
                 from openai import OpenAI
 
-                # Ollama 等 OpenAI 兼容接口通常接受任意非空 api_key
+                # OpenAI-compatible interfaces such as Ollama usually accept any non-empty api_key.
                 api_key = config.api_key if not key_missing else "ollama"
                 kwargs: Dict = {"api_key": api_key}
                 if config.api_base:
                     kwargs["base_url"] = config.api_base
                 self._client = OpenAI(**kwargs)
             except ImportError:
-                logger.warning("openai 包未安装，降级为 mock 模式。")
+                logger.warning("The openai package is not installed; falling back to mock mode.")
                 self._mock = True
 
     def _chat_completion(
@@ -96,7 +96,7 @@ class LLMClient:
         except Exception as e_inner:
             if extract_features:
                 logger.warning(
-                    "带 logprobs 的请求失败（%s），改用无 logprobs 重试（部分本地服务不支持）。",
+                    "Request with logprobs failed (%s); retrying without logprobs because some local services do not support them.",
                     e_inner,
                 )
                 kwargs.pop("logprobs", None)
@@ -112,13 +112,13 @@ class LLMClient:
         extract_features: bool = True,
     ) -> Dict:
         """
-        调用 LLM 生成答案，同时提取置信度特征。
+        Call the LLM to generate an answer and extract confidence features.
 
-        返回字典：
-          answer       : str   生成的答案文本
-          mean_logprob : float 生成 token 的平均对数概率（越高越自信）
-          entropy      : float top-logprobs 估计的平均熵（越低越自信）
-          token_count  : int   生成 token 数
+        Returns a dictionary:
+          answer       : str   generated answer text
+          mean_logprob : float mean token log probability; higher means more confident
+          entropy      : float mean entropy estimated from top logprobs; lower means more confident
+          token_count  : int   number of generated tokens
         """
         prompt = format_answer_prompt(question=question, context=context)
         if self._mock:
@@ -142,7 +142,7 @@ class LLMClient:
                 "token_count": token_count,
             }
         except Exception as e:
-            logger.error("LLM 调用失败：%s，降级为 mock。", e)
+            logger.error("LLM call failed: %s; falling back to mock.", e)
             return self._mock_generate(context)
 
     def generate_n(
@@ -153,9 +153,9 @@ class LLMClient:
         temperature: float,
     ) -> Tuple[List[str], Dict[str, float]]:
         """
-        单次请求生成 n 个完成（Pass 1 语义熵 / 自一致性），与 Stage1 的 temperature、n 对齐。
-        返回 (answers, meta)，meta 含 token_count（近似每完成一次）、latency_ms、answer_logprob。
-        其中 answer_logprob 对应首个采样答案（通常即 Stage1 当前答案）的平均 token logprob。
+        Generate n completions in one request for Pass 1 semantic entropy / self-consistency, aligned with Stage 1 temperature and n.
+        Return (answers, meta); meta includes token_count (roughly per completion), latency_ms, and answer_logprob.
+        answer_logprob corresponds to the mean token logprob of the first sampled answer, usually the current Stage 1 answer.
         """
         prompt = format_answer_prompt(question=question, context=context)
         n = max(1, int(n))
@@ -188,7 +188,7 @@ class LLMClient:
                 )
             except Exception as e_inner:
                 logger.warning(
-                    "批量 n=%d 请求失败（%s），先改无 logprobs 重试，再回退逐条采样。",
+                    "Batched n=%d request failed (%s); retry without logprobs first, then fall back to one-by-one sampling.",
                     n,
                     e_inner,
                 )
@@ -224,7 +224,7 @@ class LLMClient:
             lat = (time.perf_counter() - t0) * 1000.0
             return texts, {"token_count": tc, "latency_ms": lat, "answer_logprob": first_logprob}
         except Exception as e:
-            logger.error("generate_n 失败：%s，降级为 mock。", e)
+            logger.error("generate_n failed: %s; falling back to mock.", e)
             base = self._mock_generate(context)["answer"]
             rng = random.Random(42)
             parts = base.split()
@@ -255,7 +255,7 @@ class LLMClient:
             )
             return (response.choices[0].message.content or "").strip()
         except Exception as e:
-            logger.error("intermediate answer 调用失败：%s，降级为 mock。", e)
+            logger.error("intermediate-answer call failed: %s; falling back to mock.", e)
             return self._mock_generate(document)["answer"]
 
     def generate_follow_up_query(self, question: str, trace: str, retriever_backend: str) -> str:
@@ -275,11 +275,11 @@ class LLMClient:
             text = (response.choices[0].message.content or "").strip()
             return self._extract_query(text, question)
         except Exception as e:
-            logger.error("follow-up query 调用失败：%s，回退为原问题。", e)
+            logger.error("follow-up query call failed: %s; falling back to the original question.", e)
             return question
 
     def self_evaluate_score(self, question: str, context: str, answer: str) -> float:
-        """让模型对当前答案打 1~5 分；失败时返回 0。"""
+        """Ask the model to score the current answer from 1 to 5; return 0 on failure."""
         if self._mock:
             return 0.0
         prompt = SELF_EVAL_PROMPT.format(
@@ -300,7 +300,7 @@ class LLMClient:
                 return 0.0
             return float(int(m.group(1)))
         except Exception as e:
-            logger.warning("self_evaluate_score 调用失败：%s", e)
+            logger.warning("self_evaluate_score call failed: %s", e)
             return 0.0
 
     # ──────────────────────────────────────────────────────────
@@ -321,7 +321,7 @@ class LLMClient:
     # ──────────────────────────────────────────────────────────
     @staticmethod
     def _extract_features(logprobs_obj) -> tuple:
-        """从 OpenAI logprobs 对象中提取平均对数概率和熵。"""
+        """Extract mean log probability and entropy from an OpenAI logprobs object."""
         if logprobs_obj is None or not logprobs_obj.content:
             return 0.0, 0.0, 0
 
@@ -334,7 +334,7 @@ class LLMClient:
 
             if tok.top_logprobs:
                 raw_lps = np.array([t.logprob for t in tok.top_logprobs])
-                # 对 top-k 概率做 softmax 归一化后估计熵
+                # Estimate entropy after softmax-normalizing top-k probabilities.
                 log_probs_shifted = raw_lps - raw_lps.max()
                 probs = np.exp(log_probs_shifted)
                 probs /= probs.sum()
@@ -347,7 +347,7 @@ class LLMClient:
 
     @staticmethod
     def _mock_generate(context: str) -> Dict:
-        """离线模拟：从上下文抽取首个名词短语作为答案。"""
+        """Offline simulation: extract the first noun phrase from context as the answer."""
         words = context.split()
         answer = " ".join(words[:3]) if len(words) >= 3 else context[:20]
         return {

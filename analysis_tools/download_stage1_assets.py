@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 """
-预下载第一阶段资源：
-  - 三大多跳 QA 数据集（Hugging Face Parquet）
-  - Llama-3.1-8B-Instruct 权重（需 HF 账号接受 Meta 许可并设置 HF_TOKEN）
+Pre-download Stage 1 resources:
+  - The three multi-hop QA datasets (Hugging Face Parquet)
+  - Llama-3.1-8B-Instruct weights (requires accepting Meta terms on Hugging Face and setting HF_TOKEN)
 
-数据集默认走国内镜像 https://hf-mirror.com。
-模型权重：默认先连官方 https://huggingface.co（需能访问；可设 HTTPS_PROXY）。若超时或目录里只有配置没有
-model-*.safetensors，会自动改用 ModelScope（LLM-Research/Meta-Llama-3.1-8B-Instruct，国内通常更快）。
-也可直接：python ... --model --via-modelscope
+Datasets default to the China-accessible mirror https://hf-mirror.com.
+Model weights: first try official https://huggingface.co by default (requires access; HTTPS_PROXY can be set). If it times out or only config files are present without
+model-*.safetensors，the script automatically falls back to ModelScope (LLM-Research/Meta-Llama-3.1-8B-Instruct, usually faster in China).
+You can also run directly: python ... --model --via-modelscope
 
-用法:
+Usage:
   python -u scripts/download_stage1_assets.py --datasets
   python -u scripts/download_stage1_assets.py --model
   python -u scripts/download_stage1_assets.py --model --via-modelscope
   python -u scripts/download_stage1_assets.py --all
-  # 更快（需 pip install hf_transfer）:
+  # Faster path (requires pip install hf_transfer):
   python -u scripts/download_stage1_assets.py --all --hf-transfer
 """
 from __future__ import annotations
@@ -25,10 +25,10 @@ import os
 import sys
 from pathlib import Path
 
-# 与 stage1.run_stage1 保持一致
-# Hotpot distractor 与 MuSiQue 在 Hub 上仅提供 train/validation；test 由 prepare_data 从 validation 尾部切分；
-# Calib+Dev 从剩余 validation 池中 seed 打乱后各取配额，与 Test 的 id 正交。
-# 若 validation 偏小（如 MuSiQue），prepare_data 会收窄 test，优先保证 Calib+Dev 满额（见 docs/experiments.md A2）。
+# Keep this consistent with stage1.run_stage1.
+# Hotpot distractor and MuSiQue only provide train/validation on the Hub; prepare_data slices test from the tail of validation.
+# Calib+Dev quotas are sampled from the remaining validation pool after seed-based shuffling, with IDs disjoint from Test.
+# If validation is small, as in MuSiQue, prepare_data shrinks test and prioritizes full Calib+Dev quotas; see docs/experiments.md A2.
 HF_SPECS = {
     "hotpotqa": ("hotpot_qa", None, ("train", "validation"), "refs/convert/parquet", "distractor"),
     "musique": ("dgslibisey/MuSiQue", None, ("train", "validation"), None, None),
@@ -36,32 +36,32 @@ HF_SPECS = {
 }
 
 LLAMA_ID = "meta-llama/Meta-Llama-3.1-8B-Instruct"
-# 与 HF 权重布局兼容，供无法直连 huggingface.co 时使用
+# Compatible with the HF weight layout for environments that cannot reach huggingface.co directly.
 MODELSCOPE_LLAMA_ID = "LLM-Research/Meta-Llama-3.1-8B-Instruct"
 
-# 国内常用 HF 镜像（hf-mirror 与 Hub API 路径兼容，datasets/hub 均识别 HF_ENDPOINT）
+# Common China-accessible HF mirror; hf-mirror is Hub API path compatible and datasets/hub honor HF_ENDPOINT.
 DEFAULT_CN_HF_ENDPOINT = "https://hf-mirror.com"
-# 门控模型：镜像站通常 403，必须用官方 endpoint + token
+# Gated model: mirrors usually return 403, so use the official endpoint plus token.
 OFFICIAL_HF_ENDPOINT = "https://huggingface.co"
 
-# 分片文件若小于此值视为未下完/损坏（8B 每片约数 GB）
+# Shard files smaller than this are treated as incomplete/corrupt; 8B shards are several GB each.
 _MIN_SHARD_BYTES = 100 * 1024 * 1024
 
 
 def _configure_download_env(*, cn_mirror: bool, hf_transfer: bool) -> None:
-    """必须在 import datasets / huggingface_hub 之前调用。"""
+    """Call this before importing datasets / huggingface_hub."""
     if cn_mirror:
         os.environ["HF_ENDPOINT"] = DEFAULT_CN_HF_ENDPOINT
-        print(f"[hub] 使用国内镜像 HF_ENDPOINT={DEFAULT_CN_HF_ENDPOINT}")
+        print(f"[hub] Using China-accessible mirror HF_ENDPOINT={DEFAULT_CN_HF_ENDPOINT}")
     if hf_transfer:
         try:
             import hf_transfer  # noqa: F401
 
             os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
-            print("[hub] 已启用 hf_transfer 并行下载")
+            print("[hub] Enabled hf_transfer parallel download")
         except ImportError:
             print(
-                "[hub] 未安装 hf_transfer，跳过并行加速（可执行: pip install hf_transfer）",
+                "[hub] hf_transfer is not installed; skipping parallel acceleration (run: pip install hf_transfer)",
                 file=sys.stderr,
             )
 
@@ -107,7 +107,7 @@ def _expected_safetensor_shards(local_dir: Path) -> set[str]:
 
 
 def llama_weights_complete(local_dir: Path) -> bool:
-    """检查是否存在可用的 Llama safetensors 分片（避免 Hub 超时后误报成功）。"""
+    """Check for usable Llama safetensors shards to avoid false success after Hub timeouts."""
     local_dir = local_dir.resolve()
     single = local_dir / "model.safetensors"
     if single.is_file() and single.stat().st_size >= _MIN_SHARD_BYTES:
@@ -131,9 +131,9 @@ def _download_model_hf(local_dir: Path, token: str | bool) -> None:
     os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "600")
     os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "120")
     print(f"[model] Hugging Face: {LLAMA_ID} -> {local_dir}")
-    print(f"[model] endpoint={OFFICIAL_HF_ENDPOINT}（可设 HTTPS_PROXY 以穿越网络限制）")
+    print(f"[model] endpoint={OFFICIAL_HF_ENDPOINT}(set HTTPS_PROXY if needed for network access)")
     if token is True:
-        print("[model] 未设置 HF_TOKEN 环境变量，将使用 HF_HOME 下已保存的令牌")
+        print("[model] HF_TOKEN is not set; using the saved token under HF_HOME")
     snapshot_download(
         repo_id=LLAMA_ID,
         local_dir=str(local_dir),
@@ -161,19 +161,19 @@ def download_model(local_dir: Path, *, via_modelscope: bool) -> None:
         try:
             _download_model_hf(local_dir, token)
         except Exception as e:
-            print(f"[model] Hugging Face 下载异常（将尝试 ModelScope）: {e}", file=sys.stderr)
+            print(f"[model] Hugging Face download failed; trying ModelScope: {e}", file=sys.stderr)
         if not llama_weights_complete(local_dir):
             print(
-                "[model] 未检测到完整 safetensors 分片（常见于 huggingface.co 连接超时），"
-                "改用 ModelScope 拉取权重…",
+                "[model] Complete safetensors shards were not detected, often due to huggingface.co timeouts; "
+                "falling back to ModelScope for weights...",
                 file=sys.stderr,
             )
             _download_model_modelscope(local_dir)
 
     if not llama_weights_complete(local_dir):
         raise RuntimeError(
-            "模型权重仍不完整。可尝试："
-            "1) export HTTPS_PROXY=... 后重试官方 Hub；"
+            "Model weights are still incomplete. Try:"
+            "1) export HTTPS_PROXY=... and retry the official Hub;"
             "2) python -u scripts/download_stage1_assets.py --model --via-modelscope；"
             "3) pip install -U modelscope"
         )
@@ -189,12 +189,12 @@ def main() -> None:
     parser.add_argument(
         "--no-cn-mirror",
         action="store_true",
-        help="不强制国内镜像，使用官方 huggingface.co（或你已导出的 HF_ENDPOINT）",
+        help="Do not force the China-accessible mirror; use official huggingface.co or the HF_ENDPOINT you exported.",
     )
     parser.add_argument(
         "--hf-transfer",
         action="store_true",
-        help="启用 huggingface 的 hf_transfer 多连接下载（需 pip install hf_transfer）",
+        help="Enable Hugging Face hf_transfer multi-connection download; requires pip install hf_transfer.",
     )
     parser.add_argument(
         "--model-dir",
@@ -205,7 +205,7 @@ def main() -> None:
     parser.add_argument(
         "--via-modelscope",
         action="store_true",
-        help="仅从 ModelScope 下载（跳过 Hugging Face，适合无法访问 huggingface.co 的环境）",
+        help="Download only from ModelScope, skipping Hugging Face; useful when huggingface.co is unreachable.",
     )
     args = parser.parse_args()
     if not args.datasets and not args.model and not args.all:
@@ -225,12 +225,12 @@ def main() -> None:
             download_model(Path(args.model_dir), via_modelscope=args.via_modelscope)
         except Exception as e:
             print(
-                "\n模型下载失败。\n"
-                "- 若在国内无法访问 huggingface.co：请使用\n"
+                "\nModel download failed.\n"
+                "- If huggingface.co is unreachable from your network, use\n"
                 f"    python -u scripts/download_stage1_assets.py --model --via-modelscope --model-dir {args.model_dir}\n"
-                "- 若走官方 Hub：需能访问 huggingface.co（可设 HTTPS_PROXY），并在\n"
-                "  https://huggingface.co/meta-llama/Meta-Llama-3.1-8B-Instruct 完成许可，且 export HF_TOKEN=…\n"
-                f"详情: {e}\n",
+                "- If using the official Hub, ensure huggingface.co is reachable (HTTPS_PROXY may help),\n"
+                "  accept the license at https://huggingface.co/meta-llama/Meta-Llama-3.1-8B-Instruct, and export HF_TOKEN=...\n"
+                f"Details: {e}\n",
                 file=sys.stderr,
             )
             raise SystemExit(1) from e

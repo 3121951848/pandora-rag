@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 """
-在 Calib 上训练轻量质量预测器（逻辑回归），估计 P(F1≥γ|浅层特征)。
+Train a lightweight quality predictor (logistic regression) on Calib to estimate P(F1>=gamma | shallow features).
 
-支持两种特征集：
-  1. 仅浅层特征（原版）
-  2. 浅层特征 + Probe p_continue（增强版，零成本额外维）
+Supports two feature sets:
+  1. Shallow features only (original).
+  2. Shallow features plus Probe p_continue (enhanced, zero extra-cost dimension).
 
-附带校准评估工具（Brier Score / ECE）。
+Includes calibration diagnostics (Brier score / ECE).
 """
 
 from typing import Any, Dict, List, Literal, Optional, Tuple
@@ -19,7 +19,7 @@ from sklearn.preprocessing import StandardScaler
 
 
 # ---------------------------------------------------------------------------
-# 数据构建
+# Data construction
 # ---------------------------------------------------------------------------
 
 def build_step_quality_dataset(
@@ -31,9 +31,9 @@ def build_step_quality_dataset(
     probe_probs: Optional[Dict[Tuple[str, int], float]] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
-    每一步一行：特征为浅层向量（可选拼 probe p_continue），标签为 1[该步 F1 >= γ]。
+    One row per step: features are shallow vectors, optionally concatenated with probe p_continue; label is 1[step F1 >= gamma].
 
-    若 probe_probs 非 None，则在浅层向量末尾拼一维 p_continue，可提升质量模型。
+    If probe_probs is not None, append one p_continue dimension to the shallow vector; this can improve the quality model.
     """
     xs: List[np.ndarray] = []
     ys: List[float] = []
@@ -57,12 +57,12 @@ def build_step_quality_dataset(
             xs.append(base)
             ys.append(1.0 if f1 >= float(gamma) else 0.0)
     if not xs:
-        raise RuntimeError("质量模型：Calib 上无有效 (浅层特征, 标签) 样本。")
+        raise RuntimeError("Quality model: no valid (shallow features, label) samples on Calib.")
     return np.stack(xs, axis=0), np.asarray(ys, dtype=np.float32)
 
 
 # ---------------------------------------------------------------------------
-# 训练
+# Training
 # ---------------------------------------------------------------------------
 
 def train_quality_logreg(
@@ -72,7 +72,7 @@ def train_quality_logreg(
     max_iter: int,
     random_state: int,
 ) -> Pipeline:
-    """标准化 + L2 逻辑回归（class_weight 平衡）。"""
+    """Standardization plus L2 logistic regression with balanced class weights."""
     clf = LogisticRegression(
         max_iter=int(max_iter),
         random_state=int(random_state),
@@ -90,11 +90,11 @@ def train_quality_logreg(
 
 
 # ---------------------------------------------------------------------------
-# 推理
+# Inference
 # ---------------------------------------------------------------------------
 
 def predict_success_prob(model: Pipeline, x: np.ndarray) -> np.ndarray:
-    """返回正类（F1≥γ）概率。"""
+    """Return positive-class probability P(F1>=gamma)."""
     proba = model.predict_proba(x.astype(np.float64, copy=False))
     if proba.shape[1] < 2:
         return proba[:, 0]
@@ -102,7 +102,7 @@ def predict_success_prob(model: Pipeline, x: np.ndarray) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# 阈值调优
+# Threshold tuning
 # ---------------------------------------------------------------------------
 
 def tune_quality_bar_error_based(
@@ -112,9 +112,9 @@ def tune_quality_bar_error_based(
     target_error: float,
 ) -> float:
     """
-    在 Calib 上，仅使用「探针自然停止步」上的 (p_hat, error)。
-    在 [0,1] 上网格搜索 quality_bar，使得 p_hat >= bar 的子集中
-    经验错误率 <= target_error，并取满足条件的最大 bar。
+    On Calib, use only (p_hat, error) at the probe natural stopping step.
+    Grid-search quality_bar over [0,1] so that the subset with p_hat >= bar
+    has empirical error rate <= target_error, then choose the largest feasible bar.
     """
     ph = np.asarray(p_hat_stop, dtype=np.float64).reshape(-1)
     er = np.asarray(error_stop, dtype=np.float64).reshape(-1)
@@ -140,10 +140,10 @@ def tune_quality_bar_on_calib(
     calib_method: Literal["quantile", "error_rate"] = "quantile",
 ) -> float:
     """
-    在 Calib 上校准 quality_bar。
+    Calibrate quality_bar on Calib.
 
-    - quantile（默认，推荐）：bar = p_hat 的 α 分位数，阻断最低质量的 α 比例停止。
-    - error_rate（保留对照）：最大化 bar 且满足子集经验错误率 <= α。
+    - quantile (default, recommended): bar is the alpha quantile of p_hat, blocking the lowest-quality alpha fraction of stops.
+    - error_rate (comparison): maximize bar subject to subset empirical error rate <= alpha.
     """
     ph = np.asarray(p_hat_stop, dtype=np.float64).reshape(-1)
     er = np.asarray(error_stop, dtype=np.float64).reshape(-1)
@@ -156,15 +156,15 @@ def tune_quality_bar_on_calib(
         return float(np.quantile(ph, q))
     if method == "error_rate":
         return tune_quality_bar_error_based(ph, er, target_error=target_error)
-    raise ValueError(f"未知 calib_method: {calib_method}")
+    raise ValueError(f"Unknown calib_method: {calib_method}")
 
 
 # ---------------------------------------------------------------------------
-# 校准评估
+# Calibration diagnostics
 # ---------------------------------------------------------------------------
 
 def brier_score(y_true: np.ndarray, y_prob: np.ndarray) -> float:
-    """Brier Score：越小越好，完美校准 = 0。"""
+    """Brier score: lower is better; perfect calibration is 0."""
     yt = np.asarray(y_true, dtype=np.float64).reshape(-1)
     yp = np.asarray(y_prob, dtype=np.float64).reshape(-1)
     return float(np.mean((yp - yt) ** 2))
@@ -175,7 +175,7 @@ def expected_calibration_error(
     y_prob: np.ndarray,
     n_bins: int = 10,
 ) -> float:
-    """ECE（Expected Calibration Error）：分 bin 后加权平均 |accuracy - confidence|。"""
+    """ECE (expected calibration error): weighted average |accuracy - confidence| over bins."""
     yt = np.asarray(y_true, dtype=np.float64).reshape(-1)
     yp = np.asarray(y_prob, dtype=np.float64).reshape(-1)
     bin_edges = np.linspace(0.0, 1.0, n_bins + 1)
@@ -195,7 +195,7 @@ def evaluate_quality_model(
     x: np.ndarray,
     y: np.ndarray,
 ) -> Dict[str, float]:
-    """返回 Brier Score 和 ECE 的字典。"""
+    """Return a dictionary with Brier score and ECE."""
     probs = predict_success_prob(model, x)
     return {
         "brier_score": brier_score(y, probs),

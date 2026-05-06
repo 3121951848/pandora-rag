@@ -1,16 +1,16 @@
 """
-Weitzman Pandora's Box 最优停止规则。
+Weitzman / Pandora's-box stopping utilities.
 
-1) 全局 Weitzman（训练集经验分布）：每步 k 的保留值 r_k* 满足
+1) F1-Global-Weitzman structural reference: estimate each step-k reservation r_k* from the training empirical gain distribution:
     c = E[max(G_k - r*, 0)] = (1/n) Σ max(g_i - r*, 0)
-   其中 G_k = Q(s_k) - Q(s_{k-1}) 为信息增益。用于 Static / Global-Weitzman 基线。
+   where G_k = Q(s_k) - Q(s_{k-1}) is the information gain. Used only as a static / Global-Weitzman structural reference.
 
-2) 单条轨迹 DP Oracle（上帝视角）：已知该轨迹上每一步真实 Q(s_k)=F1 时，
+2) Single-trajectory DP oracle: when the realized per-step Q(s_k)=F1 values are known for the trajectory,
     V_K = Q(s_K)，V_k = max(Q(s_k), V_{k+1} - c_{k+1})，
-   在最小 k 满足 Q(s_k) >= V_{k+1} - c_{k+1} 处停止。
-   支持每步成本 c_k（固定 / 按 token / 按延迟归一化），与 NeurIPS 形式
-   payoff Q(s_τ) - Σ_{j=1}^τ c_j 对齐。
-   step_targets[k] 提供 Phase 2 用的期望继续价值、margin 与二分类标签。
+   stop at the smallest k satisfying Q(s_k) >= V_{k+1} - c_{k+1}.
+   Supports per-step costs c_k (fixed, token-normalized, or latency-normalized), aligned with the paper objective
+   payoff Q(s_tau) - sum_{j=1}^tau c_j.
+   step_targets[k] provides expected continuation value, margin, and binary labels for Stage 2.
 """
 import logging
 from typing import Dict, List, Optional, Tuple
@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 def _unit_step_cost(step: dict, base_cost_per_step: float, cost_metric: str) -> float:
-    """从单步轨迹记录解析该步检索–生成的成本 c_k（与 cost_metric 一致）。"""
+    """Parse retrieval-generation cost c_k from a per-step trajectory record, consistent with cost_metric."""
     cost = step.get("cost") or {}
     if cost_metric == "token":
         tokens = int(cost.get("token_count", 0) or 0)
@@ -32,7 +32,7 @@ def _unit_step_cost(step: dict, base_cost_per_step: float, cost_metric: str) -> 
         return base_cost_per_step * (ms / 1000.0 if ms > 0 else 1.0)
     if cost_metric == "fixed":
         return float(base_cost_per_step)
-    raise ValueError(f"未知 cost_metric: {cost_metric!r}，应为 fixed|token|latency")
+    raise ValueError(f"Unknown cost_metric: {cost_metric!r}; expected fixed|token|latency")
 
 
 def q_and_c_values_for_trajectory(
@@ -42,8 +42,8 @@ def q_and_c_values_for_trajectory(
     cost_metric: str = "fixed",
 ) -> Tuple[Dict[int, float], Dict[int, float]]:
     """
-    将轨迹补全到 1..max_k：缺失步上 Q 沿用上一观测 F1，成本对缺失步使用 base_cost_per_step。
-    返回 q_values[k]、c_values[k]（c_k 表示从 k-1 走到 k 这一步的成本）。
+    Pad a trajectory to 1..max_k: missing-step Q carries forward the last observed F1, and missing-step cost uses base_cost_per_step.
+    Return q_values[k] and c_values[k], where c_k is the cost of moving from k-1 to k.
     """
     q_partial: Dict[int, float] = {}
     c_partial: Dict[int, float] = {}
@@ -72,7 +72,7 @@ def trajectory_cumulative_cost(
     max_k: int,
     cost_metric: str = "fixed",
 ) -> float:
-    """从轨迹缓存计算走到第 upto_step 步（含）的累计成本 Σ_{j=1}^{upto_step} c_j。"""
+    """Compute cumulative cost through upto_step inclusive from the trajectory cache."""
     steps_raw = traj.get("steps") or []
     if upto_step <= 0:
         return 0.0
@@ -89,35 +89,35 @@ def compute_reservation_value(
     bounds: tuple = (-1.0, 1.0),
 ) -> Optional[float]:
     """
-    给定信息增益的经验样本 {g_1,...,g_n}，求解 Weitzman 保留值 r*，使得：
+    Given empirical information gains {g_1,...,g_n}, solve the Weitzman reservation r* such that:
         c = (1/n) Σ max(g_i - r*, 0)
 
-    若所有增益都 ≤ cost，说明该步检索不值得，返回 None（永远停止）。
+    If all gains are <= cost, retrieval at this step is not worthwhile; return None, i.e. always stop.
     """
     gains_arr = np.array(gains, dtype=float)
 
     def equation(r):
         return np.mean(np.maximum(gains_arr - r, 0.0)) - cost
 
-    # 检查边界条件
+    # Check boundary conditions.
     val_at_lb = equation(bounds[0])
     val_at_ub = equation(bounds[1])
 
     if val_at_lb < 0:
-        # 即使 r=lb，期望增益也不够覆盖成本 -> 步骤不值得，r* 很大 -> 总是停止
+        # Even at r=lb, expected gain does not cover cost; this step is not worth it, so r* is large and the policy always stops.
         return float(bounds[1])
     if val_at_ub > 0:
-        # r=ub 时仍有剩余期望增益 -> 调宽上界
+        # If expected gain remains at r=ub, widen the upper bound.
         bounds = (bounds[0], bounds[1] * 2)
         val_at_ub = equation(bounds[1])
         if val_at_ub > 0:
-            return float(bounds[0])  # 几乎不会停止
+            return float(bounds[0])  # almost never stops
 
     try:
         r_star = brentq(equation, bounds[0], bounds[1], xtol=1e-6)
         return float(r_star)
     except ValueError as e:
-        logger.warning("保留值求解失败（%s），增益样本: mean=%.3f", e, gains_arr.mean())
+        logger.warning("Reservation solve failed (%s), gain sample mean=%.3f", e, gains_arr.mean())
         return None
 
 
@@ -127,9 +127,9 @@ def compute_all_reservation_values(
     cost: float,
 ) -> Dict[int, float]:
     """
-    从训练轨迹中统计每步 k 的信息增益分布，求解所有 r_k*。
+    Estimate each step-k information-gain distribution from training trajectories and solve all r_k* values.
 
-    返回字典 {step_k: r_k*}，k 从 1 开始。
+    Return {step_k: r_k*}, with k starting at 1.
     """
     gains_by_step: Dict[int, List[float]] = {k: [] for k in range(1, max_k + 1)}
 
@@ -160,7 +160,7 @@ def compute_all_reservation_values(
 
 
 def _proxy_scalar(step_data: dict, quality_key: str) -> float:
-    """从单步轨迹字典读取部署可见的代理质量标量（缺省为 0）。"""
+    """Read a deployable proxy-quality scalar from a per-step trajectory dictionary, defaulting to 0."""
     return float(step_data.get(quality_key, 0.0) or 0.0)
 
 
@@ -173,10 +173,10 @@ def compute_all_reservation_values_from_proxy(
     brentq_bounds: Tuple[float, float] = (-1.0, 1.0),
 ) -> Dict[int, float]:
     """
-    Deployable-GW：在训练集上用代理质量（如 self_consistency）的步间增益估计 r_k*，
-    形式与 F1 版 `compute_all_reservation_values` 相同，仅将 Q(s_k) 从 f1 换为可部署信号。
+    Deployable-GW: estimate r_k* on the training set from stepwise gains in a proxy quality such as self_consistency,
+    using the same form as the F1 version of `compute_all_reservation_values`, replacing Q(s_k)=f1 with a deployable signal.
 
-    增益：G_k = proxy(s_k) - proxy(s_{k-1})，第一步的上一步代理视为 0。
+    Gain: G_k = proxy(s_k) - proxy(s_{k-1}); the previous proxy for step 1 is treated as 0.
     """
     gains_by_step: Dict[int, List[float]] = {k: [] for k in range(1, max_k + 1)}
 
@@ -219,8 +219,8 @@ def deployable_weitzman_stopping_simulation(
     quality_key: str = "self_consistency",
 ) -> List[dict]:
     """
-    Deployable-GW 停止模拟：用代理质量与 train 上估计的 r_{k+1}* 比较决定是否停止；
-    汇报的 f1 / em 仍为该步的真实答案指标（用于与 Probe 公平比质量，停止规则不偷看 GT）。
+    Deployable-GW stopping simulation: compare proxy quality with r_{k+1}* estimated on train to decide whether to stop;
+    reported f1 / em are still the realized answer metrics at that step, for fair comparison with Probe; the stopping rule does not peek at ground truth.
     """
     results: List[dict] = []
     for traj in trajectories:
@@ -251,12 +251,12 @@ def oracle_stopping_simulation(
     max_k: int,
 ) -> List[dict]:
     """
-    在测试轨迹上模拟 Oracle 停止策略（使用真实 F1 + 真实 r*）。
+    Simulate the oracle stopping policy on test trajectories using realized F1 and realized r*.
 
-    停止规则：执行第 k 步检索后，若 Q(s_k) >= r_{k+1}* 则停止。
-    最后一步（k=max_k）强制停止。
+    Stopping rule: after executing retrieval step k, stop if Q(s_k) >= r_{k+1}*.
+    Force stop at the last step k=max_k.
 
-    返回每条轨迹的评估结果：{f1, em, steps_used}。
+    Return per-trajectory evaluation results: {f1, em, steps_used}.
     """
     results = []
     for traj in trajectories:
@@ -269,7 +269,7 @@ def oracle_stopping_simulation(
             curr_em = step_data["em"]
             steps_used = k
 
-            # 是否停止？比较当前质量与下一步保留值
+            # Stop? Compare current quality with the next-step reservation.
             next_r = reservation_values.get(k + 1, -999.0) if k < max_k else -999.0
             if curr_f1 >= next_r or k == max_k:
                 final_f1, final_em = curr_f1, curr_em
@@ -286,20 +286,20 @@ def compute_trajectory_oracle(
     cost_metric: str = "fixed",
 ) -> List[dict]:
     """
-    对每条轨迹用后向归纳（DP）计算实例级 Oracle 停止步与逐步训练标签。
+    Use backward induction (DP) per trajectory to compute the instance-level oracle stop step and stepwise training labels.
 
     V_max_k = Q(s_max_k)；V_k = max(Q(s_k), V_{k+1} - c_{k+1})。
-    停止：最小的 k ∈ {1,…,max_k-1} 使得 Q(s_k) >= V_{k+1} - c_{k+1}，否则在 max_k 停止。
+    Stop at the smallest k in {1,...,max_k-1} such that Q(s_k) >= V_{k+1} - c_{k+1}; otherwise stop at max_k.
 
-    返回每条轨迹：
+    Return per trajectory:
         id, steps_used, f1, em, step_targets
-    其中 step_targets[k]（k=1..max_k-1）为字典，含：
+    where step_targets[k] for k=1..max_k-1 is a dictionary containing:
         absolute_v_next, cost_next, expected_continue_val（=V_{k+1}-c_{k+1}）,
-        margin（= expected_continue_val - Q_k；>0 表示应继续）,
-        action_label（1=Continue, 0=Stop，用于二分类预案）。
+        margin (= expected_continue_val - Q_k; >0 means Continue),
+        action_label (1=Continue, 0=Stop, for binary supervision).
     """
     if cost_metric not in ("fixed", "token", "latency"):
-        raise ValueError("cost_metric 必须是 fixed、token 或 latency")
+        raise ValueError("cost_metric must be fixed, token, or latency")
 
     oracle_results: List[dict] = []
 

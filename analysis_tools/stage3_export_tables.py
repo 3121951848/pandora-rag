@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-从 Stage3 结果 JSON 导出论文用 Markdown 表格（stdout）。
+Export paper-ready Markdown tables from Stage 3 result JSON files to stdout.
 
   python scripts/stage3_export_tables.py
 
-依赖：results/e2_predictive/stage3_evalue_*.json 与 results/e4_fixed/stage3_evalue_*.json
+Requires results/e2_predictive/stage3_evalue_*.json and results/e4_fixed/stage3_evalue_*.json.
 """
 from __future__ import annotations
 
@@ -59,8 +59,8 @@ def main() -> None:
     e4 = root / "results" / "e4_fixed"
     datasets = ["hotpotqa", "musique", "2wiki"]
 
-    print("### Betting 消融（γ=0.5，predictive λ=1−p̂ vs fixed λ=0.5）\n")
-    print("| 数据集 | α | 策略 | 终态 E-wealth | Probe+E-value 步数 | F1 |")
+    print("### Betting ablation (gamma=0.5, predictive lambda=1-p_hat vs fixed lambda=0.5)\n")
+    print("| Dataset | alpha | Strategy | Final E-wealth | Probe+E-value steps | F1 |")
     print("|--------|---|------|---------------|-------------------|-----|")
     for ds in datasets:
         pred = _load(e2 / f"stage3_evalue_{ds}.json")
@@ -80,8 +80,8 @@ def main() -> None:
             )
     print()
 
-    print("### α 敏感性汇总（E2：predictive，相对 Probe 的 Probe+E-value，跨 γ∈{0.3,0.4,0.5,0.6} 的最小–最大区间与均值）\n")
-    print("| 数据集 | α | Δ步数% [min,max] | mean Δ步数% | ΔF1% [min,max] | mean ΔF1% |")
+    print("### Alpha-sensitivity summary (E2 predictive, Probe+E-value relative to Probe, min-max range and mean across gamma in {0.3,0.4,0.5,0.6})\n")
+    print("| Dataset | alpha | Delta steps % [min,max] | mean delta steps % | Delta F1 % [min,max] | mean delta F1 % |")
     print("|--------|---|------------------|-------------|----------------|----------|")
     for ds in datasets:
         data = _load(e2 / f"stage3_evalue_{ds}.json")

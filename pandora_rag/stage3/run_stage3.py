@@ -1,9 +1,9 @@
 """
-Stage3 主入口：加载 Stage2 探针 → Calib 上训练质量头并校准阈值 → Test 上对比
-Probe / E-value 门控（结果感知型 + 原版 indicator）/ 分位型 CP 门控，
-并输出 JSON + 累积错误率曲线 + E-wealth trace 图 + Markdown 报告。
+Stage 3 main entry: load the Stage 2 probe, train the quality head on Calib, calibrate thresholds, and compare on Test
+Probe, E-value gating (outcome-aware plus original indicator), and quantile-style CP gating,
+then emit JSON, cumulative-error curves, E-wealth trace plots, and Markdown reports.
 
-Stage2 相关细节均经 ``stage3.adapters.stage2_probe``；本脚本只做编排。
+All Stage 2 details go through ``stage3.adapters.stage2_probe``; this script only orchestrates runs.
 
 Usage:
   python -m stage3.run_stage3 --datasets hotpotqa,musique,2wiki --gammas 0.5
@@ -57,7 +57,7 @@ LOGGER = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# 辅助
+# Helpers
 # ---------------------------------------------------------------------------
 
 def _stage2_cfg(s3: Stage3Config) -> Stage2Config:
@@ -104,7 +104,7 @@ def _collect_calib_stop_stats(
 
 
 # ---------------------------------------------------------------------------
-# 绘图
+# Plotting
 # ---------------------------------------------------------------------------
 
 def _plot_cumulative_errors(
@@ -161,11 +161,11 @@ def _build_selective_prediction_metrics(
     gamma: float,
 ) -> Dict[str, Any]:
     """
-    基于 E-wealth cap 的逐样本拒答（Selective Prediction）：
-    - 处理第 i 个测试样本前，若 wealth_{i-1} ≥ cap=1/alpha（含数值裁剪容差），则该样本 abstain
-    - E-wealth 可升可降，因此拒答是**按时刻**门控，而非「首次触 cap 后永久拒答」
-    - Coverage = 回答样本数 / 总样本数
-    - Selective accuracy = 回答样本中 F1 >= gamma 的比例
+    Per-sample abstention based on the E-wealth cap (selective prediction):
+    - Before processing test sample i, abstain if wealth_{i-1} >= cap=1/alpha, including numerical clipping tolerance.
+    - E-wealth can rise or fall, so abstention is time-local gating rather than permanent abstention after the first cap hit.
+    - Coverage = answered samples / total samples
+    - Selective accuracy = fraction of answered samples with F1 >= gamma
     """
     n = int(len(rows))
     if n <= 0:
@@ -182,7 +182,7 @@ def _build_selective_prediction_metrics(
         }
 
     cap = float(1.0 / float(alpha))
-    # EWealthTracker 裁剪乘子后 wealth 可能略低于 cap（如 9.99999999），用相对容差判定“已触 cap”
+    # After EWealthTracker clips a multiplier, wealth may be slightly below cap, e.g. 9.99999999, so use relative tolerance to mark cap reached.
     cap_tol = max(1e-6 * cap, 1e-9)
     trigger_idx: Optional[int] = None
 
@@ -249,7 +249,7 @@ def _plot_selective_tradeoff(
 
 
 # ---------------------------------------------------------------------------
-# 单数据集单 gamma
+# Single dataset and single gamma
 # ---------------------------------------------------------------------------
 
 def _run_one_gamma(
@@ -268,7 +268,7 @@ def _run_one_gamma(
     test_hmap: Dict[Tuple[str, int], np.ndarray],
     test_hd: int,
 ) -> Dict[str, Any]:
-    """对一个 (dataset, gamma) 组合，跑所有 alpha × 策略。"""
+    """Run all alpha x strategy combinations for one (dataset, gamma)."""
 
     x_q, y_q = build_step_quality_dataset(
         calib_traj,
@@ -356,7 +356,7 @@ def _run_one_gamma(
             for mode in s3.post_cap_interventions:
                 m = str(mode).strip().lower()
                 if not m or m not in allowed_iv:
-                    LOGGER.warning("跳过未知 post_cap_intervention: %s", mode)
+                    LOGGER.warning("Skipping unknown post_cap_intervention: %s", mode)
                     continue
                 ev_iv, w_iv = simulate_evalue_outcome_aware(
                     ordered_test, test_probs, shallow_test_q, qmodel,
@@ -466,7 +466,7 @@ def _run_one_gamma(
 
 
 # ---------------------------------------------------------------------------
-# 单数据集入口
+# Single-dataset entry point
 # ---------------------------------------------------------------------------
 
 def run_dataset_stage3(
@@ -491,7 +491,7 @@ def run_dataset_stage3(
             ckpt = ckpt_found
 
     if not ckpt.exists():
-        raise FileNotFoundError(f"未找到 Stage2 探针 checkpoint：{ckpt}（请先跑 stage2 或指定 --probe-checkpoint）")
+        raise FileNotFoundError(f"Stage 2 probe checkpoint not found: {ckpt}. Run Stage 2 first or specify --probe-checkpoint.")
 
     bundle = load_stage2_probe_bundle(ckpt, device)
     arch_tag = (
@@ -500,7 +500,7 @@ def run_dataset_stage3(
         else ("mlp_v2" if bundle.dual_input else "mlp")
     )
     LOGGER.info(
-        "%s 加载探针 arch=%s shallow_only=%s threshold=%.4f ckpt=%s",
+        "%s loaded probe arch=%s shallow_only=%s threshold=%.4f ckpt=%s",
         dataset, arch_tag, bundle.shallow_only, bundle.probe_threshold, ckpt,
     )
 
@@ -523,7 +523,7 @@ def run_dataset_stage3(
 
     per_gamma: Dict[str, Any] = {}
     for gamma in s3.gammas:
-        LOGGER.info("%s γ=%.2f 开始...", dataset, gamma)
+        LOGGER.info("%s gamma=%.2f started...", dataset, gamma)
         per_gamma[str(gamma)] = _run_one_gamma(
             s3, dataset, float(gamma), cfg2, bundle,
             calib_traj, calib_probs, shallow_calib,
@@ -556,7 +556,7 @@ def run_dataset_stage3(
     json_path.parent.mkdir(parents=True, exist_ok=True)
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(out_bundle, f, indent=2, ensure_ascii=False)
-    LOGGER.info("%s Stage3 结果已写入 %s", dataset, json_path)
+    LOGGER.info("%s Stage 3 results written to %s", dataset, json_path)
 
     _generate_markdown_report(s3, dataset, out_bundle)
 
@@ -568,7 +568,7 @@ def run_dataset_stage3(
 
 
 # ---------------------------------------------------------------------------
-# Markdown 报告
+# Markdown report
 # ---------------------------------------------------------------------------
 
 def _generate_markdown_report(
@@ -585,7 +585,7 @@ def _generate_markdown_report(
     report_path.parent.mkdir(parents=True, exist_ok=True)
 
     lines: List[str] = []
-    lines.append(f"# Stage3 E-value 报告：{dataset}")
+    lines.append(f"# Stage 3 E-value Report: {dataset}")
     lines.append("")
     lines.append(f"- Probe checkpoint: `{bundle.get('probe_checkpoint', 'N/A')}`")
     lines.append(f"- Betting strategy: {bundle.get('betting_strategy', 'N/A')}")
@@ -605,7 +605,7 @@ def _generate_markdown_report(
                       f"Pos rate: {qm.get('positive_rate', 'N/A'):.2f}")
         lines.append("")
 
-        lines.append("| α | 策略 | Avg F1 | Error Rate | Avg Steps | Quality Bar / CP τ |")
+        lines.append("| α | Strategy | Avg F1 | Error Rate | Avg Steps | Quality Bar / CP τ |")
         lines.append("|---|------|--------|------------|-----------|-------------------|")
 
         for a_str, a_data in g_data.get("per_alpha", {}).items():
@@ -657,7 +657,7 @@ def _generate_markdown_report(
 
     with report_path.open("w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
-    LOGGER.info("Markdown 报告写入 %s", report_path)
+    LOGGER.info("Markdown report written to %s", report_path)
 
 
 # ---------------------------------------------------------------------------
@@ -665,7 +665,7 @@ def _generate_markdown_report(
 # ---------------------------------------------------------------------------
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Stage3 E-value 风险控制实验")
+    p = argparse.ArgumentParser(description="Stage 3 E-value risk-monitoring experiment")
     p.add_argument("--datasets", type=str, default="hotpotqa,musique,2wiki")
     p.add_argument("--root-dir", type=str, default=".")
     p.add_argument("--max-k", type=int, default=5)
@@ -679,26 +679,26 @@ def parse_args() -> argparse.Namespace:
         choices=("last_token", "mean_pool", "last_mean_blend"),
     )
     p.add_argument("--artifact-suffix", type=str, default="",
-                    help="与 stage2 --artifact-suffix 一致")
+                    help="Match stage2 --artifact-suffix.")
     p.add_argument(
         "--probe-checkpoint", type=str, default="",
-        help="显式指定 probe_mlp*.pt；默认自动搜索",
+        help="Explicitly specify probe_mlp*.pt; defaults to automatic search.",
     )
 
     p.add_argument("--gammas", type=str, default="0.5",
-                    help="逗号分隔 γ 值（F1 < γ 视为错误）")
+                    help="Comma-separated gamma values; F1 < gamma is treated as an error.")
     p.add_argument("--alphas", type=str, default="0.1,0.2",
-                    help="逗号分隔名义水平")
+                    help="Comma-separated nominal levels.")
 
     p.add_argument("--betting-strategy", type=str, default="predictive",
                     choices=("fixed", "predictive"))
     p.add_argument("--betting-lambda", type=float, default=0.5,
-                    help="fixed betting 时的 λ 值")
+                    help="Lambda value for fixed betting.")
     p.add_argument("--no-outcome-aware", action="store_true",
-                    help="使用原版 indicator betting（不推荐；做对照用）")
+                    help="Use original indicator betting; not recommended, for comparison only.")
 
     p.add_argument("--quality-use-probe-prob", action="store_true", default=True,
-                    help="质量模型加入 Probe p_continue 特征")
+                    help="Add Probe p_continue as a quality-model feature.")
     p.add_argument("--no-quality-probe-prob", dest="quality_use_probe_prob",
                     action="store_false")
     p.add_argument("--quality-max-iter", type=int, default=300)
@@ -708,12 +708,12 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default="quantile",
         choices=("quantile", "error_rate"),
-        help="quality_bar 校准方式：quantile(默认推荐) 或 error_rate(原版对照)",
+        help="quality_bar calibration method: quantile (recommended default) or error_rate (original comparison).",
     )
 
     p.add_argument("--shift-type", type=str, default="none",
                     choices=("none", "sudden", "gradual", "periodic"),
-                    help="分布漂移类型")
+                    help="Distribution-shift type.")
     p.add_argument("--shift-fraction", type=float, default=0.5)
 
     p.add_argument("--shuffle-test-seed", type=int, default=42)
@@ -722,19 +722,19 @@ def parse_args() -> argparse.Namespace:
         "--post-cap-interventions",
         type=str,
         default="abstain,raise_budget,fixed_k",
-        help="逗号分隔：abstain | raise_budget | fixed_k；空字符串关闭（仅 outcome-aware E-value）",
+        help="Comma-separated: abstain | raise_budget | fixed_k; empty string disables it (outcome-aware E-value only).",
     )
     p.add_argument(
         "--intervention-min-steps",
         type=int,
         default=0,
-        help="raise_budget：wealth≥cap 时强制至少走到该步；0 表示用 --max-k",
+        help="raise_budget: when wealth >= cap, force at least this step; 0 uses --max-k.",
     )
     p.add_argument(
         "--intervention-fixed-k",
         type=int,
         default=0,
-        help="fixed_k：wealth≥cap 时固定采用该步答案；0 表示用 --max-k",
+        help="fixed_k: when wealth >= cap, use the answer at this fixed step; 0 uses --max-k.",
     )
     return p.parse_args()
 
@@ -786,7 +786,7 @@ def main() -> None:
     allowed = {"hotpotqa", "musique", "2wiki"}
     bad = [d for d in datasets if d not in allowed]
     if bad:
-        raise ValueError(f"不支持的数据集：{bad}")
+        raise ValueError(f"Unsupported dataset: {bad}")
 
     ckpt_opt = Path(args.probe_checkpoint) if str(args.probe_checkpoint).strip() else None
     if ckpt_opt is not None and not ckpt_opt.is_absolute():
@@ -797,7 +797,7 @@ def main() -> None:
         LOGGER.info("===== Stage3 dataset: %s =====", ds)
         all_out[ds] = run_dataset_stage3(s3, ds, probe_checkpoint=ckpt_opt)
 
-    LOGGER.info("Stage3 全部完成。")
+    LOGGER.info("Stage 3 complete.")
 
 
 if __name__ == "__main__":

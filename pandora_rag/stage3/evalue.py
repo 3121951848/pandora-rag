@@ -1,15 +1,15 @@
 from __future__ import annotations
 
 """
-E-wealth 更新与多种 betting multiplier 实现。
+E-wealth updates and betting multiplier implementations.
 
-支持两类 betting 策略：
-  1. **Indicator**（原版）：p_hat ≥ bar 时乘 1/(1-α)，否则乘 1（仅增不减，不观测结果）。
-  2. **Outcome-aware**（推荐）：观测真实错误指标 e_n 后更新，构成严格超鞅：
+Supports two betting strategies:
+  1. **Indicator** (original): multiply by 1/(1-alpha) when p_hat >= bar, otherwise by 1; nondecreasing and outcome-free.
+  2. **Outcome-aware** (recommended): update after observing the realized error indicator e_n, forming a valid supermartingale:
      M_n = 1 - λ_n + λ_n * e_n / α
-     其中 λ_n 为 betting fraction。λ 越大越激进。
+     where lambda_n is the betting fraction. Larger lambda is more aggressive.
 
-不含 PyTorch / 轨迹 IO；Stage2 变更不应需要修改本文件。
+Contains no PyTorch or trajectory IO; Stage 2 changes should not require edits here.
 """
 
 import math
@@ -18,19 +18,19 @@ from typing import List, Literal, Sequence
 
 
 # ---------------------------------------------------------------------------
-# 基础工具
+# Basic utilities
 # ---------------------------------------------------------------------------
 
 def wealth_cap(alpha: float) -> float:
-    """Ville 型边界：关注 E_n 是否超过 1/α。"""
+    """Ville-style boundary: track whether E_n exceeds 1/alpha."""
     a = float(alpha)
     if not (0.0 < a < 1.0):
-        raise ValueError(f"alpha 必须在 (0,1)，收到 {alpha}")
+        raise ValueError(f"alpha must be in (0,1), got {alpha}")
     return 1.0 / a
 
 
 # ---------------------------------------------------------------------------
-# Indicator betting（原版，保留做基线对照）
+# Indicator betting (original; kept as a comparison baseline)
 # ---------------------------------------------------------------------------
 
 def betting_multiplier_indicator(
@@ -40,8 +40,8 @@ def betting_multiplier_indicator(
     quality_bar: float,
 ) -> float:
     """
-    原版 indicator 策略：p_hat ≥ bar 时乘 1/(1-α)，否则不下注（乘 1）。
-    不观测真实结果，wealth 只增不减。保留做对照基线。
+    Original indicator strategy: multiply by 1/(1-alpha) when p_hat >= bar; otherwise make no bet (multiply by 1).
+    Does not observe outcomes and wealth is nondecreasing. Kept as a comparison baseline.
     """
     if quality_prob >= float(quality_bar):
         return 1.0 / (1.0 - float(alpha))
@@ -49,7 +49,7 @@ def betting_multiplier_indicator(
 
 
 # ---------------------------------------------------------------------------
-# Outcome-aware betting（推荐）
+# Outcome-aware betting (recommended)
 # ---------------------------------------------------------------------------
 
 BettingStrategy = Literal["fixed", "predictive"]
@@ -63,16 +63,16 @@ def compute_betting_lambda(
     eps: float = 0.01,
 ) -> float:
     """
-    计算 betting fraction λ_n ∈ (0, 1)。
+    Compute betting fraction lambda_n in (0, 1).
 
-    - fixed:       λ = fixed_lambda（常数）
-    - predictive:  λ = clip(1 - p_hat, eps, 1-eps)，质量差 → 下注更大
+    - fixed:       lambda = fixed_lambda (constant)
+    - predictive:  lambda = clip(1 - p_hat, eps, 1-eps); lower predicted quality yields a larger bet
     """
     if strategy == "fixed":
         return max(eps, min(1.0 - eps, float(fixed_lambda)))
     if strategy == "predictive":
         return max(eps, min(1.0 - eps, 1.0 - float(p_hat)))
-    raise ValueError(f"未知 betting strategy: {strategy}")
+    raise ValueError(f"Unknown betting strategy: {strategy}")
 
 
 def outcome_aware_multiplier(
@@ -81,23 +81,23 @@ def outcome_aware_multiplier(
     alpha: float,
 ) -> float:
     """
-    结果感知型 betting multiplier：
+    Outcome-aware betting multiplier:
 
         M_n = 1 - λ_n + λ_n * e_n / α
 
-    性质：
-    - 若 e_n=0（正确停止）：M = 1 - λ < 1 → wealth 下降
-    - 若 e_n=1（错误停止）：M = 1 - λ + λ/α > 1 → wealth 上升
-    - E_H₀[M] = 1（当真实错误率 = α 时为鞅）
-    - E_H₀[M] < 1（当真实错误率 < α 时为超鞅）
+    Properties:
+    - If e_n=0 (correct stop), M = 1 - lambda < 1, so wealth decreases.
+    - If e_n=1 (erroneous stop), M = 1 - lambda + lambda/alpha > 1, so wealth increases.
+    - E_H0[M] = 1 when the true error rate equals alpha, giving a martingale.
+    - E_H0[M] < 1 when the true error rate is below alpha, giving a supermartingale.
     """
     lam = float(lambda_n)
     e = int(error)
     a = float(alpha)
     if not (0.0 < a < 1.0):
-        raise ValueError(f"alpha 需在 (0,1)，收到 {a}")
+        raise ValueError(f"alpha must be in (0,1), got {a}")
     if not (0.0 < lam < 1.0):
-        raise ValueError(f"lambda 需在 (0,1)，收到 {lam}")
+        raise ValueError(f"lambda must be in (0,1), got {lam}")
     return 1.0 - lam + lam * float(e) / a
 
 
@@ -107,7 +107,7 @@ def outcome_aware_multiplier(
 
 @dataclass
 class EWealthTracker:
-    """跨样本累积 E-wealth（乘积过程）。"""
+    """Cross-sample cumulative E-wealth product process."""
 
     alpha: float
     wealth: float = 1.0
@@ -127,11 +127,11 @@ class EWealthTracker:
 
     def try_apply_multiplier(self, mult: float) -> float:
         """
-        若 wealth * mult 超过 1/α，返回裁剪后乘子；否则返回原 mult。
+        If wealth * mult exceeds 1/alpha, return a clipped multiplier; otherwise return the original multiplier.
         """
         m = float(mult)
         if m <= 0.0 or math.isnan(m) or math.isinf(m):
-            raise ValueError(f"非法 betting 乘子: {m}")
+            raise ValueError(f"Invalid betting multiplier: {m}")
         next_w = self.wealth * m
         cap = self.cap
         if next_w <= cap + 1e-12:
@@ -139,7 +139,7 @@ class EWealthTracker:
         return cap / self.wealth * (1.0 - 1e-9)
 
     def apply(self, mult: float) -> None:
-        """应用乘子并记录 trace。"""
+        """Apply a multiplier and append to the trace."""
         m = self.try_apply_multiplier(mult)
         self.wealth *= m
         self.trace.append(self.wealth)
@@ -150,24 +150,24 @@ class EWealthTracker:
         lambda_n: float,
     ) -> float:
         """
-        结果感知更新：观测 e_n 后计算 M_n 并应用。返回实际使用的 multiplier。
+        Outcome-aware update: after observing e_n, compute and apply M_n. Return the multiplier actually used.
         """
         mult = outcome_aware_multiplier(lambda_n, error, self.alpha)
         self.apply(mult)
         return mult
 
     def would_exceed_cap_with_indicator(self, quality_bar: float, p_hat: float) -> bool:
-        """原版 indicator 策略下，是否会超过 cap（用于向后兼容的门控判断）。"""
+        """Whether the original indicator strategy would exceed the cap, for backward-compatible gating checks."""
         mult = betting_multiplier_indicator(p_hat, alpha=self.alpha, quality_bar=quality_bar)
         return self.wealth * mult > self.cap + 1e-12
 
 
 # ---------------------------------------------------------------------------
-# 工具函数
+# Utility functions
 # ---------------------------------------------------------------------------
 
 def cumulative_error_rate_curve(errors: Sequence[int]) -> List[float]:
-    """errors[i] ∈ {0,1} 表示第 i 个样本是否错误；返回前缀平均错误率。"""
+    """errors[i] in {0,1} indicates whether sample i is erroneous; return prefix-average error rates."""
     out: List[float] = []
     s = 0
     for i, e in enumerate(errors, start=1):

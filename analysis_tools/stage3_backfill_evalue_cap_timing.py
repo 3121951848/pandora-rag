@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-为已有 Stage3 JSON（含 wealth_trace、尚无 evalue_cap_timing）回填检测延迟字段。
+Backfill detection-timing fields for existing Stage 3 JSON files that have wealth_trace but no evalue_cap_timing.
 
   python scripts/stage3_backfill_evalue_cap_timing.py [json_path ...]
 
-未传参时默认处理 results/stage3_evalue_{hotpotqa,musique,2wiki}.json。
-加 `--force` 时覆盖已有 `evalue_cap_timing` 字段。
+With no arguments, process results/stage3_evalue_{hotpotqa,musique,2wiki}.json by default.
+With --force, overwrite an existing evalue_cap_timing field.
 """
 from __future__ import annotations
 

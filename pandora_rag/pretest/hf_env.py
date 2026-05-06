@@ -1,4 +1,4 @@
-"""将 Hugging Face 缓存固定到仓库根目录 `.hf_cache`，避免沿用已损坏或不可用的系统 HF_HOME。"""
+"""Pin the Hugging Face cache to repo-root `.hf_cache` to avoid reusing a broken or unavailable system HF_HOME."""
 from __future__ import annotations
 
 import os
@@ -10,9 +10,9 @@ def repo_root() -> Path:
 
 
 def init_pandora_hf_home(*, root: Path | None = None) -> Path:
-    """在 import datasets / transformers 之前调用。
+    """Call before importing datasets / transformers.
 
-    若设置 ``PANDORA_USE_SYSTEM_HF_HOME=1``（或 true/yes），则保留环境变量中的 ``HF_HOME``。
+    If ``PANDORA_USE_SYSTEM_HF_HOME=1`` (or true/yes), keep the ``HF_HOME`` environment variable.
     """
     r = root if root is not None else repo_root()
     target = (r / ".hf_cache").resolve()

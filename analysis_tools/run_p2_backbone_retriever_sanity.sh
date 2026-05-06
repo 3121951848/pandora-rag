@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# P2: 小规模跨检索器 sanity check（bm25 vs Contriever+BGE），与主实验同生成器（默认 Llama-3.1-8B）。
-# 使用互相隔离的 --root-dir，避免 cache/trajectories 与主 run 混用。
+# P2: Small cross-retriever sanity check (bm25 vs Contriever+BGE) using the same generator as the main experiment, default Llama-3.1-8B.
+# Use isolated --root-dir values to avoid mixing cache/trajectories with the main run.
 #
-# 前置：vLLM 已起在 OPENAI_API_BASE（默认 http://127.0.0.1:8000/v1）；Contriever+BGE 需 GPU（RETRIEVER_DEVICE）。
+# Prerequisite: vLLM is running at OPENAI_API_BASE, default http://127.0.0.1:8000/v1; Contriever+BGE requires a GPU via RETRIEVER_DEVICE.
 #
-# 用法：
+# Usage:
 #   chmod +x scripts/run_p2_backbone_retriever_sanity.sh
 #   ./scripts/run_p2_backbone_retriever_sanity.sh
 #
-# 环境变量（可选）：
-#   P2_REPO_ROOT        仓库根（默认：脚本所在目录的父目录）
-#   P2_BASE             隔离运行根目录（默认：runs/p2_backbone_sanity）
-#   P2_DATASETS         逗号分隔（默认：hotpotqa；可加 2wiki）
-#   P2_TRAIN_QUOTA 等    小样本配额，默认 train=200 calib=80 dev=80 test=120
-#   P2_COPY_DATA_FROM   若设为当前仓库根，则先 cp -a data 到各 root-dir，避免重复下数据（仍需各自 cache）
-#   RETRIEVER_DEVICE    contriever_bge 用，默认 cuda:2
-#   HIDDEN_STATE_DEVICE 逐步 hidden，默认 cuda:1（与 RETRIEVER_DEVICE 错开）
+# Optional environment variables:
+#   P2_REPO_ROOT        Repository root, default: parent of the script directory
+#   P2_BASE             Isolated run root, default: runs/p2_backbone_sanity
+#   P2_DATASETS         Comma-separated list, default: hotpotqa; 2wiki can be added
+#   P2_TRAIN_QUOTA and related vars    Small-sample quotas, default train=200 calib=80 dev=80 test=120
+#   P2_COPY_DATA_FROM   If set to the current repo root, cp -a data into each root-dir to avoid repeated dataset downloads; each run still needs its own cache.
+#   RETRIEVER_DEVICE    Used by contriever_bge, default cuda:2
+#   HIDDEN_STATE_DEVICE Per-step hidden extraction, default cuda:1, separate from RETRIEVER_DEVICE
 
 set -euo pipefail
 
@@ -44,8 +44,8 @@ fi
 
 export PYTHONPATH="${P2_REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 
-# vLLM 建议独占一张物理 GPU；Contriever+BGE 与逐步 hidden 勿同卡（易 OOM）。
-# 默认：检索 cuda:2，hidden cuda:1（若未显式设置）。
+# Give vLLM its own physical GPU; avoid putting Contriever+BGE and per-step hidden extraction on the same GPU due to OOM risk.
+# Defaults: retrieval cuda:2 and hidden cuda:1 unless explicitly set.
 export RETRIEVER_DEVICE="${RETRIEVER_DEVICE:-cuda:2}"
 export HIDDEN_STATE_DEVICE="${HIDDEN_STATE_DEVICE:-cuda:1}"
 

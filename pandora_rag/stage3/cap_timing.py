@@ -1,5 +1,5 @@
 """
-E-wealth 触及 cap 的时刻统计（用于漂移后「检测延迟」与 JSON 报告）。
+Timing statistics for E-wealth reaching the cap, used for post-shift detection delay and JSON reports.
 """
 from __future__ import annotations
 
@@ -15,10 +15,10 @@ def evalue_cap_timing(
     shift_fraction: float,
 ) -> Dict[str, Any]:
     """
-    wealth_trace[k]：处理完前 k 个（按当前测试排列顺序）样本后的 E-wealth；k=0 为初值 1。
+    wealth_trace[k]: E-wealth after processing the first k samples in the current test order; k=0 is the initial value 1.
 
-    sudden：前 ``cut=int(n*shift_fraction)`` 个样本为「正常段」，其后为难例段（与 ``build_shift_ordering`` 一致）。
-    gradual / periodic：同样用 ``cut`` 表示流前半/后半分界，用于报告「后半段首次触 cap」。
+    sudden: the first ``cut=int(n*shift_fraction)`` samples are the normal segment, followed by the hard segment, matching ``build_shift_ordering``.
+    gradual / periodic: use ``cut`` as the stream midpoint for reporting the first cap hit in the second half.
     """
     cap_tol = max(1e-6 * cap, 1e-9)
 
@@ -36,7 +36,7 @@ def evalue_cap_timing(
     samples_after_shift: Optional[int] = None
     if shift_type != "none":
         cut = int(float(n_samples) * float(shift_fraction))
-        # 首个后段样本处理完毕后 wealth 下标为 cut+1
+        # After the first second-half sample is processed, the wealth index is cut+1.
         for i in range(cut + 1, len(wealth_trace)):
             if at_cap(wealth_trace[i]):
                 first_after_shift = int(i)

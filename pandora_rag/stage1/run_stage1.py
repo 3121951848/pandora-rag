@@ -10,16 +10,16 @@ Covers:
 Usage:
   python -m stage1.run_stage1 --datasets hotpotqa,musique,2wiki --max-k 5
 
-动态特征（B1）：每步检索与生成后，将 hidden state 存为 ``cache/features/.../hidden_states/{id}_step{k}.npz``。
-若已有轨迹但缺 .npz，可用 ``--skip-prepare --reextract-hidden-only`` 仅从 trajectories.jsonl 重提（不重复调用 LLM）。
-若某 split 的 trajectories.jsonl 条数少于 data/processed 下对应 jsonl，说明该 split 轨迹未跑满；可用 ``--skip-prepare --collect-splits train`` 只补跑指定 split 的检索+LLM+每步 hidden（其余 split 沿用已有缓存）。
+Dynamic features (B1): after each retrieval-generation step, save hidden states to ``cache/features/.../hidden_states/{id}_step{k}.npz``.
+If trajectories already exist but .npz files are missing, use ``--skip-prepare --reextract-hidden-only`` to re-extract from trajectories.jsonl without calling the LLM again.
+If a split has fewer trajectories.jsonl rows than the corresponding data/processed jsonl, that split is incomplete; use ``--skip-prepare --collect-splits train`` to fill only that split while reusing caches for the others.
 
-``--skip-prepare`` 表示「跳过已具备完整 ``data/processed`` 与 manifest 的数据集的 prepare」；若多数据集串联时某一数据集尚缺这些文件，则**仅对该数据集自动执行** ``prepare_data``（从 HF 拉取并写出），不会重算已有产物的数据集。
+``--skip-prepare`` skips prepare for datasets that already have complete ``data/processed`` files and manifests. If one dataset is missing those files in a multi-dataset run, ``prepare_data`` runs only for that dataset and does not recompute existing artifacts.
 
-数据划分默认 Train=4000 / Calib=1000 / Dev=1000 / Test=1000；无独立 test split 时从 validation 划 test，
-若 validation 总条数不足 Calib+Dev+Test，则自动收窄 test（保证 Calib/Dev 满额），详见 docs/experiments.md A2。
-NLI 默认 CPU（NLI_DEVICE）。权重可放任意盘：设 NLI_MODEL_DIR 指向本地下载目录
-（如 models/cross-encoder-nli-deberta-v3-small）即离线加载。
+Default splits are Train=4000 / Calib=1000 / Dev=1000 / Test=1000; when no independent test split exists, test is sliced from validation,
+and if validation is too small for Calib+Dev+Test, test is automatically shrunk to preserve full Calib/Dev quotas; see docs/experiments.md A2.
+NLI defaults to CPU (NLI_DEVICE). Weights may live anywhere: set NLI_MODEL_DIR to the local download directory
+such as models/cross-encoder-nli-deberta-v3-small for offline loading.
 """
 
 from __future__ import annotations
@@ -50,7 +50,7 @@ from pretest.hf_env import init_pandora_hf_home
 
 init_pandora_hf_home()
 
-# 未设置 HF_ENDPOINT 时默认走 hf-mirror，减轻国内直连 huggingface.co 的延迟。
+# When HF_ENDPOINT is unset, default to hf-mirror to reduce direct huggingface.co latency in restricted networks.
 if os.environ.get("PANDORA_NO_CN_HF_MIRROR", "").lower() not in ("1", "true", "yes"):
     if not (os.environ.get("HF_ENDPOINT") or "").strip():
         os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
@@ -69,18 +69,18 @@ from pretest.utils.weitzman import (
 )
 from qa_shared.prompts import append_trace_step, format_answer_prompt
 
-# Hugging Face 上可用的 Parquet 镜像（旧名 musique / 2wikimultihopqa 已不可用）
-# hotpotqa：datasets>=3 下官方脚本含已废弃的 List feature；用 Hub ``refs/convert/parquet`` 下的
-# ``distractor/`` 目录（load_dataset(..., data_dir="distractor")），勿再传 config 名 ``distractor``。
+# Hugging Face Parquet mirrors; the old musique / 2wikimultihopqa names are no longer available.
+# hotpotqa: the official script under datasets>=3 contains a deprecated List feature; use the Hub ``refs/convert/parquet``
+# ``distractor/`` directory via load_dataset(..., data_dir="distractor"); do not pass config name ``distractor``.
 HF_DATASET_IDS = {
     "hotpotqa": ("hotpot_qa", None, "refs/convert/parquet", "distractor"),
     "musique": ("dgslibisey/MuSiQue", None, None, None),
     "2wiki": ("framolfese/2WikiMultihopQA", None, None, None),
 }
 
-# 勿请求 HF 的 test split，由 prepare_data 从 validation 尾部切出 test：
-# - hotpotqa / musique：镜像无 test；
-# - 2wiki：framolfese 镜像的 test 分割 gold 为空（answer、supporting_facts 全空），无法算 F1/Oracle。
+# Do not request the HF test split; prepare_data slices test from the tail of validation:
+# - hotpotqa / musique：mirror has no test split；
+# - 2wiki：the framolfese mirror has empty gold fields in the test split, so F1/Oracle cannot be computed.
 HF_DATASETS_WITHOUT_TEST_SPLIT = frozenset({"hotpotqa", "musique", "2wiki"})
 
 DEFAULT_LLM_MODEL = "meta-llama/Meta-Llama-3.1-8B-Instruct"
@@ -105,16 +105,16 @@ class Stage1Config:
     hidden_state_model: Optional[str] = None
     hidden_state_max_length: int = 2048
     root_dir: Path = Path(".")
-    # 迭代检索后端：bm25（默认）或 contriever_bge（facebook/contriever-msmarco + BAAI/bge-reranker-v2-m3）
+    # Iterative retrieval backend: bm25 (default) or contriever_bge (facebook/contriever-msmarco + BAAI/bge-reranker-v2-m3).
     retriever_backend: str = "bm25"
     contriever_model_id: str = "facebook/contriever-msmarco"
     reranker_model_id: str = "BAAI/bge-reranker-v2-m3"
     contriever_shortlist_k: int = 32
     rerank_batch_size: int = 8
     retriever_device: Optional[str] = None
-    # 并行 worker 数（多线程并发 item 处理，LLM 调用并发，本地模型推理加锁串行）
+    # Number of parallel workers; item processing and LLM HTTP calls are concurrent, while local model inference is serialized by locks.
     num_workers: int = 1
-    # 跳过每步 self_eval HTTP 调用（节省 50% LLM 请求，self_eval_score 记为 0）
+    # Skip per-step self_eval HTTP calls, saving about 50% of LLM requests; self_eval_score is set to 0.
     skip_self_eval: bool = False
 
     @property
@@ -192,7 +192,7 @@ def _heuristic_nli(question: str, context: str) -> Tuple[float, float]:
 
 
 class NLICrossEncoderScorer:
-    """cross-encoder/nli-deberta-v3-small：文档 vs 问题+历史上下文（docs/experiments.md B2）。"""
+    """cross-encoder/nli-deberta-v3-small: document vs question plus history context; see docs/experiments.md B2."""
 
     DEFAULT_HUB_ID = "cross-encoder/nli-deberta-v3-small"
 
@@ -226,7 +226,7 @@ class NLICrossEncoderScorer:
             self._ent_idx = 1
         if self._con_idx is None:
             self._con_idx = 0
-        LOGGER.info("NLI CrossEncoder 已加载: %s (%s)", self.model_id, self._device)
+        LOGGER.info("NLI CrossEncoder loaded: %s (%s)", self.model_id, self._device)
 
     def entail_contra(self, premise: str, hypothesis: str) -> Tuple[float, float]:
         if not _normalize_text(premise) or not _normalize_text(hypothesis):
@@ -252,15 +252,15 @@ class NLICrossEncoderScorer:
             con = float(probs[self._con_idx].item()) if self._con_idx is not None else 0.0
             return ent, con
         except Exception as exc:
-            LOGGER.warning("NLI 推理失败，回退启发式：%s", exc)
+            LOGGER.warning("NLI inference failed; using heuristic fallback: %s", exc)
             return _heuristic_nli(hypothesis, premise)
 
 
 def _resolve_hidden_state_device(torch_module: Any) -> str:
     """
-    为 transformers 侧选择运行设备。
-    - 未设置 HIDDEN_STATE_DEVICE 或设为 auto：在可见 GPU 中选剩余显存（free）最大的一张。
-    - 否则：cpu / cuda:N / cuda:0 等形式按字面使用（便于调试或与 vLLM 错卡）。
+    Select the runtime device for transformers.
+    - If HIDDEN_STATE_DEVICE is unset or auto, choose the visible GPU with the largest free memory.
+    - Otherwise use literal values such as cpu, cuda:N, or cuda:0 for debugging or separating from vLLM.
     """
     raw = (os.getenv("HIDDEN_STATE_DEVICE") or "").strip()
     if raw:
@@ -287,7 +287,7 @@ def _resolve_hidden_state_device(torch_module: Any) -> str:
             best_idx = idx
     dev = f"cuda:{best_idx}"
     LOGGER.info(
-        "HiddenStateExtractor 选用剩余显存最多的 GPU: %s (约 %.2f GiB 空闲)",
+        "HiddenStateExtractor selected the GPU with the most free memory: %s (about %.2f GiB free)",
         dev,
         best_free / (1024**3),
     )
@@ -296,8 +296,8 @@ def _resolve_hidden_state_device(torch_module: Any) -> str:
 
 def _resolve_local_llama_weights_dir(cfg: Stage1Config) -> Optional[Path]:
     """
-    解析 Meta-Llama-3.1-8B-Instruct 本地权重目录（见 docs/STORAGE_LAYOUT.md：优先 --root-dir、再仓库 models/、再 PANDORA_MODELS_ROOT）。
-    顺序：--root-dir 下 models/ → 本仓库根目录 models/ → 环境变量 PANDORA_MODELS_ROOT。
+    Resolve the local Meta-Llama-3.1-8B-Instruct weights directory; see docs/STORAGE_LAYOUT.md: prefer --root-dir, then repo models/, then PANDORA_MODELS_ROOT.
+    Order: models/ under --root-dir, then repo-root models/, then PANDORA_MODELS_ROOT.
     """
     name = "Meta-Llama-3.1-8B-Instruct"
     repo_root = Path(__file__).resolve().parent.parent
@@ -323,8 +323,8 @@ class HiddenStateExtractor:
             from transformers import AutoModelForCausalLM, AutoTokenizer
         except ImportError as exc:
             raise ImportError(
-                "提取真实 hidden states 需要安装 transformers 与 torch。"
-                "请先执行: pip install -U transformers torch"
+                "Extracting real hidden states requires transformers and torch."
+                "Run first: pip install -U transformers torch"
             ) from exc
 
         model_hint = (cfg.hidden_state_model or "").strip()
@@ -549,14 +549,14 @@ def _load_hf_split(dataset_name: str, split_name: str) -> Optional[Dataset]:
             ds = load_dataset(repo, split=split_name, **kw)
         return ds
     except Exception as exc:
-        LOGGER.warning("加载数据集 %s split=%s 失败：%s", dataset_name, split_name, exc)
+        LOGGER.warning("Failed to load dataset %s split=%s: %s", dataset_name, split_name, exc)
         return None
 
 
 def prepare_data(cfg: Stage1Config, dataset_name: str) -> Dict[str, int]:
     """
-    按 docs/experiments.md：Train/Calib/Dev/Test 四切分，id 互不重叠；Calib+Dev 均从同一条 validation
-    池中用 seed 打乱后顺序切出，专用于后续 E-value / CP 校准（严禁与 Test 重叠）。
+    Follow docs/experiments.md: Train/Calib/Dev/Test are disjoint; Calib+Dev are both drawn from one validation
+    pool after seed-based shuffling and are reserved for later E-value / CP calibration; they must not overlap Test.
     """
     rng = random.Random(cfg.seed)
     train_raw = _load_hf_split(dataset_name, "train")
@@ -568,8 +568,8 @@ def prepare_data(cfg: Stage1Config, dataset_name: str) -> Dict[str, int]:
 
     if train_raw is None and val_raw is None and test_raw is None:
         raise RuntimeError(
-            f"无法加载数据集 {dataset_name}。请检查 Hugging Face 可访问性（或 HF_ENDPOINT 设置），"
-            "或先手动准备 data/processed 与 data/splits。"
+            f"Could not load dataset {dataset_name}. Check Hugging Face access or HF_ENDPOINT,"
+            "or manually prepare data/processed and data/splits first."
         )
 
     train_list = list(train_raw) if train_raw is not None else []
@@ -581,19 +581,19 @@ def prepare_data(cfg: Stage1Config, dataset_name: str) -> Dict[str, int]:
         V = len(val_list)
         if V < need_val:
             raise RuntimeError(
-                f"{dataset_name}: validation 共 {V} 条，不足以划分 Calib+Dev（需 {need_val} 条互不重复样本）。"
+                f"{dataset_name}: validation has {V} rows, not enough for Calib+Dev, which need {need_val} disjoint samples."
             )
-        # 无独立 test split 时从 validation 尾部划 test，但必须为 Calib+Dev 留出空间。
-        # MuSiQue 等数据集的 validation 较小（≈2.4k），若固定 test=1000 会导致剩余 <2000。
+        # When no independent test split exists, slice test from the tail of validation while leaving room for Calib+Dev.
+        # Datasets such as MuSiQue have small validation splits (about 2.4k); fixing test=1000 would leave fewer than 2000 rows.
         max_test = V - need_val
         cut = min(cfg.test_quota, max_test)
         if cut < 1:
             raise RuntimeError(
-                f"{dataset_name}: validation={V} 在预留 Calib+Dev={need_val} 后无法划出 test。"
+                f"{dataset_name}: validation={V} cannot provide a test split after reserving Calib+Dev={need_val}."
             )
         if cut < cfg.test_quota:
             LOGGER.warning(
-                "%s: validation=%d 条，test 由请求的 %d 收窄为 %d，以保证 Calib=%d + Dev=%d。",
+                "%s: validation=%d rows; test was shrunk from requested %d to %d to preserve Calib=%d + Dev=%d.",
                 dataset_name,
                 V,
                 cfg.test_quota,
@@ -606,8 +606,8 @@ def prepare_data(cfg: Stage1Config, dataset_name: str) -> Dict[str, int]:
 
     if len(val_list) < need_val:
         raise RuntimeError(
-            f"{dataset_name}: validation 池不足以划分 Calib+Dev（需 {need_val} 条互不重复样本，"
-            f"当前 validation 剩余 {len(val_list)} 条）。"
+            f"{dataset_name}: validation pool is too small for Calib+Dev, which need {need_val} disjoint samples; "
+            f"remaining validation rows: {len(val_list)}."
         )
 
     val_order = list(range(len(val_list)))
@@ -676,7 +676,7 @@ def prepare_data(cfg: Stage1Config, dataset_name: str) -> Dict[str, int]:
 
 def _context_upto_step(steps_sorted: List[Dict[str, Any]], k_target: int) -> str:
     """
-    与 collect_trajectories 中一致：按步序累积非空 retrieved_doc，得到第 k_target 步 extract 时用的上下文。
+    Match collect_trajectories: accumulate non-empty retrieved_doc values by step to reconstruct context for k_target extraction.
     """
     acc = ""
     for s in steps_sorted:
@@ -696,11 +696,11 @@ def reextract_hidden_states_from_trajectories(
     hidden_state_extractor: HiddenStateExtractor,
 ) -> int:
     """
-    不调用检索/LLM，仅根据已有 trajectories.jsonl 重建每步 (question, context, answer) 并写入 ``{id}_step{k}.npz``。
+    Do not call retrieval or the LLM; reconstruct each step (question, context, answer) from existing trajectories.jsonl and write ``{id}_step{k}.npz``.
     """
     traj_path = cfg.trajectories_dir / dataset_name / split / "trajectories.jsonl"
     if not traj_path.exists():
-        raise FileNotFoundError(f"缺少轨迹缓存，无法重提 hidden states：{traj_path}")
+        raise FileNotFoundError(f"Missing trajectory cache, cannot re-extract hidden states: {traj_path}")
     rows = _read_jsonl(traj_path)
     feature_dir = cfg.features_dir / dataset_name / split / "hidden_states"
     feature_dir.mkdir(parents=True, exist_ok=True)
@@ -749,9 +749,9 @@ def _retrieve_step_docs(
         return docs[0], float(scores[0]), int(idxs[0])
     if backend == "contriever_bge":
         if dense_rerank is None:
-            raise ValueError("retriever_backend=contriever_bge 但未提供 ContrieverBgeRetriever 实例")
+            raise ValueError("retriever_backend=contriever_bge but no ContrieverBgeRetriever instance was provided")
         return dense_rerank.retrieve_top1(query, used)
-    raise ValueError(f"未知 retriever_backend={cfg.retriever_backend!r}，可选: bm25, contriever_bge")
+    raise ValueError(f"Unknown retriever_backend={cfg.retriever_backend!r}; choices: bm25, contriever_bge")
 
 
 def collect_trajectories(
@@ -764,7 +764,7 @@ def collect_trajectories(
 ) -> int:
     in_path = cfg.data_processed_dir / dataset_name / f"{split}.jsonl"
     if not in_path.exists():
-        raise FileNotFoundError(f"缺少处理后数据：{in_path}")
+        raise FileNotFoundError(f"Missing processed data: {in_path}")
     rows = _read_jsonl(in_path)
 
     llm_cfg_obj = type("TmpCfg", (), {})()
@@ -779,7 +779,7 @@ def collect_trajectories(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     feature_dir = cfg.features_dir / dataset_name / split / "hidden_states"
     feature_dir.mkdir(parents=True, exist_ok=True)
-    # 仅在全量新跑（非续跑）时清空旧 .npz；续跑时保留已完成 item 的特征文件。
+    # Clear old .npz files only for full fresh runs; resume mode keeps feature files for completed items.
     _is_fresh_run = not out_path.exists() or out_path.stat().st_size == 0
     if _is_fresh_run:
         for old_fp in feature_dir.glob("*.npz"):
@@ -793,17 +793,17 @@ def collect_trajectories(
 
     if skip_self_eval:
         LOGGER.info(
-            "trajectory::%s/%s skip_self_eval=True（self_eval_score 记为 0）",
+            "trajectory::%s/%s skip_self_eval=True (self_eval_score set to 0)",
             dataset_name, split,
         )
     if num_workers > 1:
         LOGGER.info(
-            "trajectory::%s/%s 并行模式 num_workers=%d",
+            "trajectory::%s/%s parallel mode num_workers=%d",
             dataset_name, split, num_workers,
         )
 
-    # 每个本地 GPU 模型用独立锁串行调用，防止多线程并发的 CUDA stream 竞争。
-    # vLLM HTTP 调用无需锁（httpx 客户端线程安全）。
+    # Serialize each local GPU model behind its own lock to avoid multithreaded CUDA stream contention.
+    # vLLM HTTP calls need no lock; the httpx client is thread-safe.
     _hidden_lock = threading.Lock()
     _retriever_lock = threading.Lock()
     _nli_lock = threading.Lock()
@@ -811,18 +811,18 @@ def collect_trajectories(
     def _process_item(
         row: Dict[str, Any],
     ) -> Optional[Tuple[Dict[str, Any], List[Tuple[Path, np.ndarray, np.ndarray]]]]:
-        """处理单条轨迹，返回 (traj_dict, [(feat_path, emb_last, emb_mean)])；失败返回 None。"""
+        """Process one trajectory and return (traj_dict, [(feat_path, emb_last, emb_mean)]); return None on failure."""
         try:
             q = row["question"]
             gold = row["answer"]
             docs_pool = row.get("documents", []) or [q]
 
-            # 预编码段落向量（无状态，每个 item 独立，加锁防止 CUDA 并发）
+            # Pre-encode passage vectors statelessly per item, with a lock to avoid concurrent CUDA execution.
             _enc_pool: Optional[List[str]] = None
             _enc_emb = None
             if backend == "contriever_bge":
                 if dense_rerank is None:
-                    raise ValueError("contriever_bge 检索需传入 dense_rerank")
+                    raise ValueError("contriever_bge retrieval requires dense_rerank")
                 with _retriever_lock:
                     _enc_pool, _enc_emb = dense_rerank.encode_docs(docs_pool)
 
@@ -837,7 +837,7 @@ def collect_trajectories(
             for k in range(1, cfg.max_k + 1):
                 query = llm.generate_follow_up_query(q, trace, backend)
 
-                # ── 检索 ──────────────────────────────────────────
+                # ── Retrieval ──────────────────────────────────────────
                 if backend == "bm25":
                     _bm25 = BM25Retriever(docs_pool)
                     _docs, _scores, _idxs = _bm25.retrieve(query, k=1, exclude_indices=used)
@@ -852,7 +852,7 @@ def collect_trajectories(
                     if doc_idx < 0:
                         break
                 else:
-                    raise ValueError(f"未知 retriever_backend={cfg.retriever_backend!r}")
+                    raise ValueError(f"Unknown retriever_backend={cfg.retriever_backend!r}")
 
                 acc_before_doc = acc_context
                 if doc_idx >= 0:
@@ -866,7 +866,7 @@ def collect_trajectories(
                 )
                 trace = append_trace_step(trace, query, doc, intermediate_answer)
 
-                # ── LLM 生成（HTTP，无需锁）─────────────────────
+                # ── LLM generation (HTTP, no lock needed)─────────────────────
                 samples, gen_meta = llm.generate_n(q, acc_context, cfg.n_samples, cfg.temperature)
                 current_answer = _normalize_text(samples[0]) if samples else ""
                 f1, em = compute_metrics(current_answer, gold)
@@ -916,7 +916,7 @@ def collect_trajectories(
                     }
                 )
 
-                # ── 提取 hidden states（GPU，加锁）────────────────
+                # ── Extract hidden states (GPU, locked)────────────────
                 with _hidden_lock:
                     embedding_last, embedding_mean = hidden_state_extractor.extract(
                         q, acc_context, current_answer
@@ -937,7 +937,7 @@ def collect_trajectories(
 
         except Exception as exc:
             LOGGER.error(
-                "轨迹处理失败 id=%s: %s", row.get("id", "?"), exc, exc_info=True
+                "Trajectory processing failed id=%s: %s", row.get("id", "?"), exc, exc_info=True
             )
             return None
 
@@ -961,7 +961,7 @@ def collect_trajectories(
     desc = f"trajectory::{dataset_name}/{split}"
     produced = 0
 
-    # 断点续跑：读取已有 JSONL 中的 id，跳过已完成的 rows
+    # Resume mode: read IDs from the existing JSONL and skip completed rows.
     done_ids: set = set()
     if out_path.exists():
         for rec in _read_jsonl(out_path):
@@ -970,7 +970,7 @@ def collect_trajectories(
                 done_ids.add(_rid)
     if done_ids:
         LOGGER.info(
-            "trajectory::%s/%s 续跑模式：已完成 %d 条，跳过重复。",
+            "trajectory::%s/%s resume mode: %d rows already complete; skipping duplicates.",
             dataset_name, split, len(done_ids),
         )
         produced = len(done_ids)
@@ -980,7 +980,7 @@ def collect_trajectories(
 
     with out_path.open(file_mode, encoding="utf-8") as writer:
         if not pending_rows:
-            LOGGER.info("trajectory::%s/%s 已全部完成，无需重跑。", dataset_name, split)
+            LOGGER.info("trajectory::%s/%s already complete; no rerun needed.", dataset_name, split)
         elif num_workers <= 1:
             for row in tqdm(pending_rows, desc=desc):
                 if _write_result(writer, _process_item(row)):
@@ -1005,7 +1005,7 @@ def _load_trajectory_jsonl(path: Path) -> List[Dict[str, Any]]:
 def _pareto_nondominated_min_cost_max_f1(
     points: Sequence[Tuple[float, float]],
 ) -> List[Tuple[float, float]]:
-    """横轴为 cost（越小越好）、纵轴为 F1（越大越好）时的非支配点集，用于包络折线。"""
+    """Non-dominated points when x-axis is cost (lower is better) and y-axis is F1 (higher is better), used for envelope lines."""
     pts = [(float(a), float(b)) for a, b in points]
     nd: List[Tuple[float, float]] = []
     for i, (cx, fy) in enumerate(pts):
@@ -1026,7 +1026,7 @@ def compute_oracle_and_pareto(cfg: Stage1Config, dataset_name: str) -> Dict[str,
     dev_path = cfg.trajectories_dir / dataset_name / "dev" / "trajectories.jsonl"
     test_path = cfg.trajectories_dir / dataset_name / "test" / "trajectories.jsonl"
     if not train_path.exists() or not test_path.exists():
-        raise FileNotFoundError(f"缺少轨迹缓存：{train_path} 或 {test_path}")
+        raise FileNotFoundError(f"Missing trajectory cache: {train_path} or {test_path}")
 
     train_traj = _load_trajectory_jsonl(train_path)
     dev_traj = _load_trajectory_jsonl(dev_path) if dev_path.exists() else []
@@ -1308,7 +1308,7 @@ def build_stage1_report(cfg: Stage1Config, datasets: Sequence[str], metrics: Dic
         unknown_gt = int(hop_info.get("unknown_gt_count", 0))
         exact_rate = float(hop_info.get("exact_match_rate_over_known", 0.0))
         if known_gt <= 0:
-            report_lines.append(f"- `{ds}`: known_gt=0, unknown_gt={unknown_gt} (缺少可用 hop 标签)")
+            report_lines.append(f"- `{ds}`: known_gt=0, unknown_gt={unknown_gt} (missing usable hop labels)")
             continue
         per_hop = hop_info.get("per_hop", [])
         details = []
@@ -1389,8 +1389,8 @@ def run_dataset_stage1(
         missing_prep = _missing_prepared_artifacts(cfg, dataset_name)
         if missing_prep:
             LOGGER.warning(
-                "--skip-prepare 已开启，但数据集 %s 仍缺 %d 个预处理文件，将自动执行 prepare_data（"
-                "仅从 HF 写入本数据集的 data/processed 与 manifest，不会重跑已存在完整产物的数据集）。",
+                "--skip-prepare is enabled, but dataset %s is still missing %d preprocessing files; prepare_data will run automatically ("
+                "writing only this dataset's data/processed files and manifest from HF, without rerunning datasets that already have complete artifacts).",
                 dataset_name,
                 len(missing_prep),
             )
@@ -1404,27 +1404,27 @@ def run_dataset_stage1(
     cached_counts: Dict[str, int] = {}
     all_splits = ("train", "calib", "dev", "test")
     if skip_trajectories and reextract_hidden_only:
-        raise ValueError("--skip-trajectories 与 --reextract-hidden-only 互斥。")
+        raise ValueError("--skip-trajectories and --reextract-hidden-only are mutually exclusive.")
     if skip_trajectories and set(collect_splits) != set(all_splits):
         raise ValueError(
-            "--skip-trajectories 已开启时不能缩小 --collect-splits（未列出的 split 不会从磁盘补算轨迹）。"
+            "When --skip-trajectories is enabled, --collect-splits cannot be narrowed because omitted splits will not be backfilled from disk."
         )
     if reextract_hidden_only and set(collect_splits) != set(all_splits):
-        raise ValueError("--reextract-hidden-only 与缩小 --collect-splits 互斥。")
+        raise ValueError("--reextract-hidden-only is mutually exclusive with narrowing --collect-splits.")
     if skip_trajectories:
         for split in all_splits:
             traj_path = cfg.trajectories_dir / dataset_name / split / "trajectories.jsonl"
             if not traj_path.exists():
                 raise FileNotFoundError(
-                    f"--skip-trajectories 已开启但缺少轨迹文件：{traj_path}。"
-                    "请先对该 split 跑过轨迹收集，或去掉该标志。"
+                    f"--skip-trajectories is enabled but trajectory file is missing: {traj_path}."
+                    "Run trajectory collection for that split first, or remove this flag."
                 )
             cached_counts[split] = len(_read_jsonl(traj_path))
     elif reextract_hidden_only:
         allowed = set(all_splits)
         bad = [s for s in reextract_splits if s not in allowed]
         if bad:
-            raise ValueError(f"--reextract-splits 含非法项 {bad}，仅允许 {sorted(allowed)}")
+            raise ValueError(f"--reextract-splits contains invalid entries {bad}; allowed values are {sorted(allowed)}")
         for split in all_splits:
             traj_path = cfg.trajectories_dir / dataset_name / split / "trajectories.jsonl"
             if split in reextract_splits:
@@ -1434,16 +1434,16 @@ def run_dataset_stage1(
             else:
                 if not traj_path.exists():
                     raise FileNotFoundError(
-                        f"--reextract-hidden-only 要求各 split 均存在轨迹；缺失：{traj_path}"
+                        f"--reextract-hidden-only requires trajectories for every split; missing: {traj_path}"
                     )
                 cached_counts[split] = len(_read_jsonl(traj_path))
     else:
         allowed_c = set(all_splits)
         bad_c = [s for s in collect_splits if s not in allowed_c]
         if bad_c:
-            raise ValueError(f"--collect-splits 含非法项 {bad_c}，仅允许 {sorted(allowed_c)}")
+            raise ValueError(f"--collect-splits contains invalid entries {bad_c}; allowed values are {sorted(allowed_c)}")
         if not collect_splits:
-            raise ValueError("--collect-splits 不能为空")
+            raise ValueError("--collect-splits must not be empty")
         for split in all_splits:
             if split in collect_splits:
                 cached_counts[split] = collect_trajectories(
@@ -1453,7 +1453,7 @@ def run_dataset_stage1(
                 traj_path = cfg.trajectories_dir / dataset_name / split / "trajectories.jsonl"
                 if not traj_path.exists():
                     raise FileNotFoundError(
-                        f"未对 split={split} 执行轨迹收集（不在 --collect-splits 中），但缺少文件：{traj_path}"
+                        f"Trajectory collection was not run for split={split} because it is not in --collect-splits, but the required file is missing: {traj_path}"
                     )
                 cached_counts[split] = len(_read_jsonl(traj_path))
 
@@ -1486,7 +1486,7 @@ def run_dataset_stage1(
         n, b = _scan_feature_files(fd)
         hidden_npz_by_split[split] = n
         bad_npz_by_split[split] = b
-    # 历史字段名保留：仅 test split 的 .npz 数量（MuSiQue test 仅 417 条 → 2085 个文件，易与「全量轨迹」混淆）
+    # Legacy field name retained: counts only .npz files for the test split; MuSiQue test has only 417 rows -> 2085 files, easy to confuse with full trajectories.
     total_feats = int(hidden_npz_by_split.get("test", 0))
     bad_feats = int(bad_npz_by_split.get("test", 0))
     hidden_npz_total = int(sum(hidden_npz_by_split.values()))
@@ -1538,43 +1538,43 @@ def parse_args() -> argparse.Namespace:
         type=str,
         choices=("fixed", "token", "latency"),
         default="fixed",
-        help="Oracle DP 与 Pareto 横轴用的步级成本：fixed=每步常数；token/latency=按轨迹缓存归一化",
+        help="Step-level cost used by Oracle DP and the Pareto x-axis: fixed=constant per step; token/latency=normalized from trajectory cache.",
     )
     parser.add_argument("--embed-dim", type=int, default=256)
     parser.add_argument(
         "--hidden-state-model",
         type=str,
         default="",
-        help="用于提取真实 hidden states 的本地目录或 Hugging Face 模型名（默认优先 models/Meta-Llama-3.1-8B-Instruct）",
+        help="Local directory or Hugging Face model name for extracting real hidden states; default prefers models/Meta-Llama-3.1-8B-Instruct.",
     )
     parser.add_argument(
         "--hidden-state-max-length",
         type=int,
         default=2048,
-        help="提取 hidden states 时的最大 token 长度（超长会截断）",
+        help="Maximum token length for hidden-state extraction; longer inputs are truncated.",
     )
     parser.add_argument("--skip-prepare", action="store_true")
     parser.add_argument(
         "--skip-trajectories",
         action="store_true",
-        help="不调用 LLM 重算轨迹与 hidden states，直接读 cache/trajectories 与 cache/features（用于只重跑部分数据集后合并报告）",
+        help="Do not call the LLM to recompute trajectories or hidden states; read cache/trajectories and cache/features directly, useful after rerunning only part of the datasets.",
     )
     parser.add_argument(
         "--reextract-hidden-only",
         action="store_true",
-        help="保留已有 trajectories.jsonl，仅按每步重建上下文并重提 hidden states 写入 {id}_step{k}.npz（不调用检索/LLM）",
+        help="Keep existing trajectories.jsonl and only reconstruct per-step context to re-extract hidden states into {id}_step{k}.npz without retrieval/LLM calls.",
     )
     parser.add_argument(
         "--reextract-splits",
         type=str,
         default="train,calib,dev,test",
-        help="与 --reextract-hidden-only 联用：逗号分隔，指定要重写 .npz 的 split；未列出的 split 只校验轨迹存在并计入条数",
+        help="Use with --reextract-hidden-only: comma-separated splits whose .npz files should be rewritten; omitted splits only validate trajectories and contribute counts.",
     )
     parser.add_argument(
         "--collect-splits",
         type=str,
         default="train,calib,dev,test",
-        help="默认全量。逗号分隔，仅对这些 split 调用检索+LLM+写 trajectories 与每步 .npz；其余 split 必须已有 trajectories.jsonl（用于补跑缺条数的 split）",
+        help="Default is all splits. Comma-separated splits for retrieval+LLM trajectory collection and per-step .npz writes; other splits must already have trajectories.jsonl.",
     )
     parser.add_argument("--root-dir", type=str, default=".")
     parser.add_argument(
@@ -1582,49 +1582,49 @@ def parse_args() -> argparse.Namespace:
         type=str,
         choices=("bm25", "contriever_bge"),
         default=((os.getenv("PANDORA_RETRIEVER_BACKEND") or "bm25").strip().lower()),
-        help="迭代检索：bm25或 contriever_bge（Contriever-MS MARCO 短名单 + bge-reranker-v2-m3）",
+        help="Iterative retrieval: bm25 or contriever_bge (Contriever-MS MARCO shortlist + bge-reranker-v2-m3).",
     )
     parser.add_argument(
         "--contriever-model",
         type=str,
         default=((os.getenv("PANDORA_CONTRIEVER_MODEL") or "facebook/contriever-msmarco").strip()),
-        help="Contriever 模型名或本地目录",
+        help="Contriever model name or local directory.",
     )
     parser.add_argument(
         "--reranker-model",
         type=str,
         default=((os.getenv("PANDORA_RERANKER_MODEL") or "BAAI/bge-reranker-v2-m3").strip()),
-        help="BGE cross-encoder 重排序模型名或本地目录",
+        help="BGE cross-encoder reranker model name or local directory.",
     )
     parser.add_argument(
         "--contriever-shortlist-k",
         type=int,
         default=int((os.getenv("PANDORA_CONTRIEVER_SHORTLIST_K") or "32").strip()),
-        help="Contriever 向量召回进入 cross-encoder 的短名单上限（候选更少时全进重排）",
+        help="Maximum Contriever vector-recall shortlist passed to the cross-encoder; all candidates are reranked if fewer are available.",
     )
     parser.add_argument(
         "--rerank-batch-size",
         type=int,
         default=int((os.getenv("PANDORA_RERANK_BATCH_SIZE") or "8").strip()),
-        help="重排序与 Contriever 编码的批大小",
+        help="Batch size for reranking and Contriever encoding.",
     )
     parser.add_argument(
         "--retriever-device",
         type=str,
         default=(os.getenv("RETRIEVER_DEVICE") or "").strip(),
-        help="检索模型设备，如 cuda / cuda:0 / cpu；默认自动检测",
+        help="Retrieval model device, e.g. cuda / cuda:0 / cpu; auto-detected by default.",
     )
     parser.add_argument(
         "--num-workers",
         type=int,
         default=int((os.getenv("PANDORA_NUM_WORKERS") or "1").strip()),
-        help="并行轨迹收集的线程数（>1 时开启并行，LLM HTTP 并发，本地 GPU 模型加锁串行）",
+        help="Number of threads for parallel trajectory collection; >1 enables concurrent LLM HTTP calls while local GPU models are serialized by locks.",
     )
     parser.add_argument(
         "--skip-self-eval",
         action="store_true",
         default=os.getenv("PANDORA_STAGE1_SKIP_SELF_EVAL", "").lower() in ("1", "true", "yes"),
-        help="跳过每步 self_evaluate_score HTTP 调用（节省 50%% LLM 请求，self_eval_score 记为 0）",
+        help="Skip per-step self_evaluate_score HTTP calls, saving about 50%% of LLM requests; self_eval_score is set to 0.",
     )
     return parser.parse_args()
 
@@ -1636,7 +1636,7 @@ def main() -> None:
     allowed = {"hotpotqa", "musique", "2wiki"}
     unknown = [d for d in datasets if d not in allowed]
     if unknown:
-        raise ValueError(f"不支持的数据集：{unknown}，只支持 {sorted(allowed)}")
+        raise ValueError(f"Unsupported dataset: {unknown}; allowed values are {sorted(allowed)}")
 
     reextract_splits = tuple(
         x.strip().lower()
@@ -1644,7 +1644,7 @@ def main() -> None:
         if x.strip()
     )
     if args.reextract_hidden_only and not reextract_splits:
-        raise ValueError("--reextract-hidden-only 需要非空的 --reextract-splits")
+        raise ValueError("--reextract-hidden-only requires non-empty --reextract-splits")
 
     collect_splits = tuple(
         x.strip().lower()
@@ -1652,7 +1652,7 @@ def main() -> None:
         if x.strip()
     )
     if not args.skip_trajectories and not args.reextract_hidden_only and not collect_splits:
-        raise ValueError("--collect-splits 不能为空")
+        raise ValueError("--collect-splits must not be empty")
 
     cfg = Stage1Config(
         seed=args.seed,
@@ -1684,7 +1684,7 @@ def main() -> None:
             miss = _missing_prepared_artifacts(cfg, ds)
             if miss:
                 LOGGER.info(
-                    "预处理：数据集 %s 在 --skip-prepare 下缺少 %d 个文件，进入该数据集时会自动 prepare。",
+                    "Preprocessing: dataset %s is missing %d files under --skip-prepare; it will be prepared automatically when reached.",
                     ds,
                     len(miss),
                 )
@@ -1698,7 +1698,7 @@ def main() -> None:
     if (cfg.retriever_backend or "").strip().lower() == "contriever_bge":
         rdev = (cfg.retriever_device or "").strip() or None
         LOGGER.info(
-            "加载 Contriever+BGE 检索：contriever=%s reranker=%s device=%s",
+            "Loading Contriever+BGE retrieval: contriever=%s reranker=%s device=%s",
             cfg.contriever_model_id,
             cfg.reranker_model_id,
             rdev or "auto",

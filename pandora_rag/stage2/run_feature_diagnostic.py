@@ -1,9 +1,9 @@
 """
-Phase D1：训练集特征 vs action_label 诊断（point-biserial、AUROC、hidden PCA、Oracle margin 分布）。
+Phase D1: training-feature vs action_label diagnostics (point-biserial, AUROC, hidden PCA, Oracle margin distribution).
 
-产出：docs/stage2_feature_diagnostic.md 与 results/stage2_feature_diagnostic_pca_<dataset>.png
+Outputs: docs/stage2_feature_diagnostic.md and results/stage2_feature_diagnostic_pca_<dataset>.png.
 
-用法：
+Usage:
   python -m stage2.run_feature_diagnostic --datasets hotpotqa,musique,2wiki
 """
 
@@ -90,7 +90,7 @@ def _plot_hidden_pca(
 ) -> Dict[str, Any]:
     meta: Dict[str, Any] = {"n_total": int(x_hidden.shape[0]), "n_used": 0, "n_zero_hidden": 0}
     if hidden_dim <= 0 or x_hidden.shape[1] == 0:
-        meta["skipped"] = "无 hidden 或未加载"
+        meta["skipped"] = "no hidden states or not loaded"
         return meta
 
     zero_mask = np.all(np.abs(x_hidden) < 1e-8, axis=1)
@@ -98,7 +98,7 @@ def _plot_hidden_pca(
     xh = x_hidden[~zero_mask]
     yh = y[~zero_mask]
     if xh.shape[0] < 10:
-        meta["skipped"] = "非零 hidden 样本过少"
+        meta["skipped"] = "too few nonzero hidden samples"
         return meta
 
     n = xh.shape[0]
@@ -171,7 +171,7 @@ def run_diagnostic(cfg: Stage2Config, dataset: str) -> Dict[str, Any]:
     )
     margins = st.get("oracle_margins")
     if not isinstance(margins, np.ndarray) or margins.shape[0] != y.shape[0]:
-        raise RuntimeError("oracle_margins 与标签行数不一致")
+        raise RuntimeError("oracle_margins and label row counts do not match")
 
     shallow_rows = _diagnose_shallow(x_s, y)
     margin_stats = _margin_fuzzy_stats(margins)
@@ -202,21 +202,21 @@ def _format_float(x: float, nd: int = 4) -> str:
 
 def _write_report(cfg: Stage2Config, sections: List[Dict[str, Any]]) -> Path:
     lines: List[str] = []
-    lines.append("# Stage 2 Phase D1：特征–标签诊断报告\n")
-    lines.append("> 训练集逐步样本：浅层特征与 Oracle `action_label`（Continue=1 / Stop=0）的单变量关联；")
-    lines.append("> Hidden states（4096 维）经 PCA 至 2D 着色；Oracle `margin` 小值占比（模糊标签）。\n")
+    lines.append("# Stage 2 Phase D1: Feature-Label Diagnostic Report\n")
+    lines.append("> Training step samples: univariate association between shallow features and Oracle `action_label` (Continue=1 / Stop=0);")
+    lines.append("> Hidden states (4096-D) colored after PCA to 2D; fraction of small Oracle `margin` values (ambiguous labels).\n")
     lines.append(
-        f"- **模糊样本定义**：|margin| < {MARGIN_FUZZY_EPS}（Oracle 决策边界附近，标签噪声大）\n"
+        f"- **Ambiguous sample definition**: |margin| < {MARGIN_FUZZY_EPS}, near the Oracle decision boundary where labels are noisy\n"
     )
 
     for sec in sections:
         ds = sec["dataset"]
-        lines.append(f"## 数据集：`{ds}`\n")
+        lines.append(f"## Dataset: `{ds}`\n")
         ts = sec["train_stats"]
-        lines.append("### 样本量\n")
-        lines.append(f"- 可训练步级样本：`{ts.get('trainable_examples', '—')}`\n")
+        lines.append("### Sample Size\n")
+        lines.append(f"- Trainable step-level samples：`{ts.get('trainable_examples', '—')}`\n")
 
-        lines.append("### 浅层特征：point-biserial r 与 AUROC（单特征 → 预测 Continue）\n")
+        lines.append("### Shallow features: point-biserial r and AUROC (single feature -> predict Continue)\n")
         lines.append("| feature | point-biserial r | p-value | AUROC |")
         lines.append("|---------|------------------|---------|-------|")
         for row in sec["shallow_feature_diag"]:
@@ -233,34 +233,34 @@ def _write_report(cfg: Stage2Config, sections: List[Dict[str, Any]]) -> Path:
             )
         lines.append("")
         ms = sec["margin_stats"]
-        lines.append("### Oracle margin 分布\n")
-        lines.append(f"- 样本数：{int(ms['n'])}")
+        lines.append("### Oracle Margin Distribution\n")
+        lines.append(f"- Sample count: {int(ms['n'])}")
         lines.append(
-            f"- |margin| < {MARGIN_FUZZY_EPS} 占比：**{ms['fuzzy_frac']*100:.2f}%** "
+            f"- |margin| < {MARGIN_FUZZY_EPS} fraction: **{ms['fuzzy_frac']*100:.2f}%** "
             f"（{int(ms['fuzzy_count'])} / {int(ms['n'])}）"
         )
         lines.append(
-            f"- |margin| 绝对值均值：{_format_float(ms['margin_abs_mean'])}；"
-            f"中位数：{_format_float(ms['margin_abs_median'])}\n"
+            f"- |margin| absolute mean: {_format_float(ms['margin_abs_mean'])}；"
+            f"median: {_format_float(ms['margin_abs_median'])}\n"
         )
 
         pca = sec["pca"]
         lines.append("### Hidden states PCA（2D）\n")
         if pca.get("skipped"):
-            lines.append(f"- 跳过：{pca['skipped']}\n")
+            lines.append(f"- Skipped: {pca['skipped']}\n")
         else:
-            lines.append(f"- 图：`{pca['path']}`")
+            lines.append(f"- Plot: `{pca['path']}`")
             lines.append(
-                f"- 用于 PCA 的点数：{pca.get('n_used', '—')}；全零 hidden 行数：{pca.get('n_zero_hidden', '—')}"
+                f"- Points used for PCA: {pca.get('n_used', '—')}；all-zero hidden rows: {pca.get('n_zero_hidden', '—')}"
             )
             ev = pca.get("explained_variance_ratio")
             if ev:
-                lines.append(f"- 前两主成分方差比：{ev[0]*100:.2f}%，{ev[1]*100:.2f}%\n")
+                lines.append(f"- First two principal-component variance ratios: {ev[0]*100:.2f}%，{ev[1]*100:.2f}%\n")
 
-    lines.append("## 解读要点（对照 plan D1）\n")
-    lines.append("- 若多数浅层特征 **AUROC < 0.60**，单变量上难以区分 Stop/Continue，提示 **特征信号不足**，宜推进 D4 补特征。")
-    lines.append("- **模糊样本占比高** 时，硬标签噪声大，会拖累 Probe 与 Focal 等损失；可与 D3 回退损失联动。")
-    lines.append("- PCA 平面上两类 **严重重叠** 时，仅靠线性可分 hidden 信息不足，与 ProbeMLP_v2 难提取信号一致。\n")
+    lines.append("## Interpretation Notes (Plan D1)\n")
+    lines.append("- If most shallow features have **AUROC < 0.60**, single features poorly distinguish Stop/Continue, suggesting weak feature signal and motivating D4 feature additions.")
+    lines.append("- A high **ambiguous-sample fraction** means hard labels are noisy and can hurt Probe/Focal losses; this can be paired with D3 loss fallback.")
+    lines.append("- Severe class overlap in the PCA plane suggests that linearly separable hidden information is insufficient, consistent with ProbeMLP_v2 struggling to extract signal.\n")
 
     out = cfg.docs_dir / "stage2_feature_diagnostic.md"
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -270,14 +270,14 @@ def _write_report(cfg: Stage2Config, sections: List[Dict[str, Any]]) -> Path:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    parser = argparse.ArgumentParser(description="Stage2 Phase D1 特征诊断")
+    parser = argparse.ArgumentParser(description="Stage 2 Phase D1 feature diagnostics")
     parser.add_argument(
         "--datasets",
         type=str,
         default="hotpotqa,musique,2wiki",
-        help="逗号分隔数据集名",
+        help="Comma-separated dataset names.",
     )
-    parser.add_argument("--root", type=Path, default=Path("."), help="仓库根目录")
+    parser.add_argument("--root", type=Path, default=Path("."), help="Repository root directory.")
     parser.add_argument("--max-k", type=int, default=5)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -288,11 +288,11 @@ def main() -> None:
 
     sections: List[Dict[str, Any]] = []
     for ds in datasets:
-        LOGGER.info("D1 诊断：%s", ds)
+        LOGGER.info("D1 diagnostics: %s", ds)
         sections.append(run_diagnostic(cfg, ds))
 
     report_path = _write_report(cfg, sections)
-    LOGGER.info("已写入 %s", report_path)
+    LOGGER.info("Wrote %s", report_path)
 
 
 if __name__ == "__main__":

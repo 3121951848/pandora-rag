@@ -1,1 +1,1 @@
-"""与外部阶段（主要为 Stage2）对接的适配层。"""
+"""Adapters for external stages, mainly Stage 2."""

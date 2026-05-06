@@ -1,9 +1,9 @@
 """
-Stage2 探针加载与逐步「继续概率」推理 —— **唯一**建议大量 import ``stage2.run_stage2`` 内部实现的位置。
+Stage 2 probe loading and per-step continuation-probability inference; this is the only recommended place to import Stage 2 internals heavily.
 
-若 Stage2 修改了：
-  - checkpoint 字段、Probe 结构、浅层特征拼接方式、或 StandardScaler 落盘格式，
-请优先在本文件内对齐；Stage3 其余模块只使用返回的 ``continue_prob`` 与 numpy 特征。
+If Stage 2 changes:
+  - checkpoint fields, Probe architecture, shallow-feature concatenation, or serialized StandardScaler format,
+align those changes here first; the rest of Stage 3 only uses returned ``continue_prob`` values and numpy features.
 """
 
 from __future__ import annotations
@@ -66,8 +66,8 @@ def find_best_probe_checkpoint(
     preferred_suffix: str = "pdopt_best",
 ) -> Optional[Path]:
     """
-    在 artifacts/probe/{dataset}/ 下自动搜索最优 checkpoint。
-    优先级：preferred_suffix → per-dataset 最优 → pdopt_best → 默认无后缀。
+    Automatically search for the best checkpoint under artifacts/probe/{dataset}/.
+    Priority: preferred_suffix -> per-dataset optimum -> pdopt_best -> default empty suffix.
     """
     base = artifacts_dir / dataset
     if not base.is_dir():
@@ -142,7 +142,7 @@ def load_stage2_probe_bundle(checkpoint: Path, device: torch.device) -> Stage2Pr
         ).to(device)
     else:
         raise ValueError(
-            f"不支持的 Stage2 checkpoint probe_arch={arch!r}（支持 mlp / mlp_v2 / mlp_v2_gru）。"
+            f"Unsupported Stage 2 checkpoint probe_arch={arch!r}; supported: mlp / mlp_v2 / mlp_v2_gru."
         )
 
     model.load_state_dict(ckpt["model_state_dict"])
@@ -223,7 +223,7 @@ def shallow_features_from_map(
     feat_map: Dict[Tuple[str, int], np.ndarray],
     shallow_dim: int,
 ) -> Dict[Tuple[str, int], np.ndarray]:
-    """从 Stage2 逐步拼接向量中取出浅层子向量（供质量模型使用）。"""
+    """Extract the shallow subvector from the Stage 2 per-step concatenated vector for the quality model."""
     return {k: np.asarray(v[:shallow_dim], dtype=np.float32) for k, v in feat_map.items()}
 
 
@@ -233,5 +233,5 @@ def simulate_probe_baseline(
     probe_threshold: float,
     cfg: Stage2Config,
 ) -> List[Dict[str, Any]]:
-    """无 E-value；与 Stage2 测试集 Probe 行为一致（给定同一组预计算概率）。"""
+    """No E-value; matches Stage 2 test-set Probe behavior for the same precomputed probabilities."""
     return _simulate_probe_policy_from_probs(trajectories, probe_threshold, cfg, continue_probs)

@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-将 Stage2 探针行的 avg_steps / F1 与可解释的归一化成本分解合并为一张表（NeurIPS P0：cost accounting）。
+Merge Stage 2 probe avg_steps / F1 rows with interpretable normalized cost components for cost accounting.
 
-默认权重为 **相对单位**（非秒），便于在论文中固定「检索一步 = 1」后比较 Full vs Lite 的特征开销假设：
+Default weights are relative units, not seconds, so the paper can fix one retrieval step as 1 and compare Full vs Lite feature-overhead assumptions:
 
-- 检索：每步 w_ret（通常 1.0）
-- 生成：每步 w_gen（可与 token 预算挂钩；也可用 --empirical-token-weight 从轨迹估计）
-- 特征：每步 w_feat_full 或 w_feat_lite（Full Probe 侧写 NLI/熵/ROUGE 等额外算子；Lite 仅廉价子集）
-- 探针前向：每步 w_probe（相对主干可忽略，但单独列出以满足审稿「probe overhead」口径）
+- Retrieval: w_ret per step, usually 1.0
+- Generation: w_gen per step; can be tied to token budgets or estimated from trajectories with --empirical-token-weight
+- Features: w_feat_full or w_feat_lite per step; Full profiles NLI/entropy/ROUGE-like operators, while Lite keeps only the cheap subset
+- Probe forward pass: w_probe per step; small relative to the backbone but listed separately for probe-overhead accounting
 
-示例::
+Example::
 
   python scripts/probe_cost_accounting.py \\
     --root-dir . --results-dir results \\
@@ -40,10 +40,10 @@ def _read_probe_row(csv_path: Path) -> Dict[str, Any]:
         raise FileNotFoundError(str(csv_path))
     df = pd.read_csv(csv_path)
     if "strategy" not in df.columns:
-        raise ValueError(f"{csv_path} 缺少 strategy 列")
+        raise ValueError(f"{csv_path} is missing the strategy column")
     sub = df[df["strategy"].astype(str).str.strip() == "Probe"]
     if sub.empty:
-        raise ValueError(f"{csv_path} 中未找到 strategy==Probe 行")
+        raise ValueError(f"{csv_path} has no strategy==Probe row")
     row = sub.iloc[0]
     out: Dict[str, Any] = {
         "avg_steps": float(row["avg_steps"]),
@@ -61,7 +61,7 @@ def _mean_tokens_per_step(
     *,
     max_lines: int = 10_000,
 ) -> float:
-    """对 jsonl 中每条轨迹的所有步，取 token_count 的样本均值。"""
+    """Average token_count over all steps in each trajectory jsonl."""
     if not trajectories_jsonl.is_file():
         return float("nan")
     vals: List[float] = []
@@ -141,7 +141,7 @@ def build_rows_for_datasets(
 
         gen_mult = 1.0
         if empirical_token_mult and np.isfinite(mtok) and mtok > 0:
-            # 将「每步 1 次生成」按相对 token 量缩放（仅作论文中可调的展示口径）
+            # Scale one generation per step by relative token volume; this is a configurable reporting convention for the paper.
             gen_mult = float(mtok)
 
         ret_mult = 1.0
@@ -179,21 +179,21 @@ def build_rows_for_datasets(
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Probe 成本分解表（Stage2 CSV + 可调权重）")
+    p = argparse.ArgumentParser(description="Probe cost breakdown table from Stage 2 CSV plus configurable weights")
     p.add_argument("--root-dir", type=str, default=".")
     p.add_argument("--results-dir", type=str, default="results")
     p.add_argument(
         "--artifact-suffix",
         type=str,
         default="",
-        help="与 stage2 输出一致，例如 _pdopt_binary_last_token 或 _probe_lite",
+        help="Match Stage 2 output, e.g. _pdopt_binary_last_token or _probe_lite.",
     )
     p.add_argument(
         "--probe-variant",
         type=str,
         choices=("full", "lite"),
         required=True,
-        help="决定使用 w_feat_full 还是 w_feat_lite 作为每步特征开销权重",
+        help="Choose w_feat_full or w_feat_lite as the per-step feature-overhead weight.",
     )
     p.add_argument(
         "--datasets",
@@ -206,35 +206,35 @@ def parse_args() -> argparse.Namespace:
         "--weight-feat-full",
         type=float,
         default=0.08,
-        help="Full Probe：每步额外特征（NLI/熵/ROUGE 等）的相对成本系数",
+        help="Full Probe relative cost coefficient for extra per-step features such as NLI, entropy, and ROUGE.",
     )
     p.add_argument(
         "--weight-feat-lite",
         type=float,
         default=0.02,
-        help="Lite Probe：仅廉价浅层时的相对成本系数",
+        help="Lite Probe relative cost coefficient for cheap shallow features only.",
     )
     p.add_argument(
         "--weight-probe-forward",
         type=float,
         default=0.01,
-        help="每步探针 MLP 前向的相对成本（相对检索步）",
+        help="Relative cost of one probe MLP forward pass per step, relative to a retrieval step.",
     )
     p.add_argument(
         "--split-for-trajectories",
         type=str,
         default="test",
-        help="读取 cache/trajectories/<ds>/<split>/trajectories.jsonl 估计 token/retrieval 均值",
+        help="Read cache/trajectories/<ds>/<split>/trajectories.jsonl to estimate token/retrieval means.",
     )
     p.add_argument(
         "--empirical-token-mult",
         action="store_true",
-        help="用轨迹中 token_count 均值缩放 generation 分量（gen *= mean_tokens_per_step）",
+        help="Scale the generation component by mean token_count from trajectories.",
     )
     p.add_argument(
         "--empirical-retrieval-mult",
         action="store_true",
-        help="用轨迹中 retrieval_calls 均值缩放 retrieval 分量",
+        help="Scale the retrieval component by mean retrieval_calls from trajectories.",
     )
     p.add_argument("--out-csv", type=str, required=True)
     return p.parse_args()

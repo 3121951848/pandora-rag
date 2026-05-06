@@ -1,10 +1,10 @@
 """
-Phase D2：在 Stage2 与 MLP 相同的 (浅层+hidden, y, margin 权重) 上训练 XGBoost，网格搜索超参，
-dev 上用与 Neural Probe 相同的 Phase C 阈值逻辑，test 上汇报 F1 / 步数，并与 Global-Weitzman 对照。
+Phase D2: train XGBoost on the same Stage 2 inputs as MLP (shallow+hidden, y, margin weights) and grid-search hyperparameters,
+using the same Phase C threshold logic as the Neural Probe on dev; report F1 / steps on test and compare with Global-Weitzman as a structural reference.
 
-产出：docs/stage2_xgboost_baseline.md、results/stage2_xgboost_baseline.json
+Outputs: docs/stage2_xgboost_baseline.md and results/stage2_xgboost_baseline.json.
 
-用法：
+Usage:
   python -m stage2.run_xgboost_baseline --datasets hotpotqa,musique,2wiki
 """
 
@@ -61,7 +61,7 @@ def _resolve_xgb_device(mode: str) -> str:
     if m in ("cpu", "cuda"):
         return m
     if m != "auto":
-        raise ValueError(f"不支持的 --xgb-device={mode}，可选 auto/cpu/cuda")
+        raise ValueError(f"Unsupported --xgb-device={mode}; choices are auto/cpu/cuda.")
     try:
         probe = xgb.XGBClassifier(
             n_estimators=1,
@@ -198,7 +198,7 @@ def _run_one_dataset(cfg: Stage2Config, dataset: str) -> Dict[str, Any]:
             }
 
     if not best:
-        raise RuntimeError(f"{dataset}: XGBoost 网格搜索未产生有效模型。")
+        raise RuntimeError(f"{dataset}: XGBoost grid search produced no valid model.")
 
     clf = best["classifier"]
     thr = float(best["threshold"])
@@ -272,16 +272,16 @@ def _run_one_dataset(cfg: Stage2Config, dataset: str) -> Dict[str, Any]:
 
 def _markdown_report(results: Dict[str, Dict[str, Any]], cfg: Stage2Config) -> str:
     lines: List[str] = [
-        "# Stage 2 Phase D2：XGBoost 基线（与 MLP 同特征）",
+        "# Stage 2 Phase D2: XGBoost Baseline (Same Features as MLP)",
         "",
-        f"- 根目录：`{cfg.root_dir.resolve()}`",
-        f"- 网格：`max_depth ∈ {GRID_MAX_DEPTH}`，`n_estimators ∈ {GRID_N_ESTIMATORS}`，`learning_rate ∈ {GRID_LEARNING_RATE}`",
-        f"- 阈值：与 Neural Probe 相同 Phase C（GW dev 步数上界 + Pareto λ 网格）",
-        f"- 浅层：`StandardScaler` fit on train；hidden 原样拼接（与 MLP 输入一致）",
+        f"- Root directory: `{cfg.root_dir.resolve()}`",
+        f"- Grid: `max_depth ∈ {GRID_MAX_DEPTH}`，`n_estimators ∈ {GRID_N_ESTIMATORS}`，`learning_rate ∈ {GRID_LEARNING_RATE}`",
+        f"- Threshold: same Phase C as Neural Probe (GW dev step cap + Pareto lambda grid)",
+        f"- Shallow: `StandardScaler` fit on train; hidden concatenated as-is, matching MLP inputs",
         "",
-        "## 决策对照（plan D2）",
+        "## Decision Comparison (Plan D2)",
         "",
-        "| 数据集 | XGB test F1 | MLP test F1（默认表） | XGB 步数 | MLP 步数 | GW F1 | 解读 |",
+        "| Dataset | XGB test F1 | MLP test F1 (default table) | XGB steps | MLP steps | GW F1 | Interpretation |",
         "|--------|------------|----------------------|----------|----------|-------|------|",
     ]
     for ds in sorted(results.keys()):
@@ -291,17 +291,17 @@ def _markdown_report(results: Dict[str, Dict[str, Any]], cfg: Stage2Config) -> s
         gw = r["test_global_weitzman"]["avg_f1"]
         mf = r["mlp_default_table_probe_f1"]
         ms = r["mlp_default_table_avg_steps"]
-        mf_s = f"{mf:.4f}" if mf is not None else "—（无 `stage2_probe_table_{ds}.csv`）"
+        mf_s = f"{mf:.4f}" if mf is not None else "—（no `stage2_probe_table_{ds}.csv`）"
         ms_s = f"{ms:.3f}" if ms is not None else "—"
 
         if mf is None:
-            verdict = "缺 MLP 默认表，无法对比"
+            verdict = "Missing MLP default table; cannot compare."
         elif abs(xp - mf) < 0.01:
-            verdict = "≈ MLP → **特征可能是瓶颈**（→ D4）"
+            verdict = "Approximately MLP -> **features may be the bottleneck** (-> D4)"
         elif xp > mf + 0.02:
-            verdict = "XGB 明显优于 MLP → **MLP 训练/容量可能是瓶颈**（→ D5）"
+            verdict = "XGB clearly beats MLP -> **MLP training/capacity may be the bottleneck** (-> D5)"
         else:
-            verdict = "略优于或略差于 MLP，需结合方差判断"
+            verdict = "Slightly above or below MLP; judge together with variance."
 
         lines.append(
             f"| {ds} | {xp:.4f} | {mf_s} | {xs:.3f} | {ms_s} | {gw:.4f} | {verdict} |"
@@ -310,7 +310,7 @@ def _markdown_report(results: Dict[str, Dict[str, Any]], cfg: Stage2Config) -> s
     lines.extend(
         [
             "",
-            "## 各数据集最优超参与 dev/test",
+            "## Best Hyperparameters and Dev/Test by Dataset",
             "",
         ]
     )
@@ -320,12 +320,12 @@ def _markdown_report(results: Dict[str, Dict[str, Any]], cfg: Stage2Config) -> s
         lines.append(f"### {ds}")
         lines.append("")
         lines.append(
-            f"- 最优：`max_depth={hp['max_depth']}`, `n_estimators={hp['n_estimators']}`, `lr={hp['learning_rate']}`"
+            f"- Best: `max_depth={hp['max_depth']}`, `n_estimators={hp['n_estimators']}`, `lr={hp['learning_rate']}`"
         )
         lines.append(f"- XGBoost device：`{r.get('xgb_device', '—')}`")
-        lines.append(f"- 选中阈值：`{r['threshold']:.4f}`（Phase C）")
+        lines.append(f"- Selected threshold: `{r['threshold']:.4f}`（Phase C）")
         lines.append(
-            f"- Dev（选完阈值后）：F1={r['dev_after_selection']['avg_f1']:.4f}, avg_steps={r['dev_after_selection']['avg_steps']:.3f}"
+            f"- Dev after threshold selection: F1={r['dev_after_selection']['avg_f1']:.4f}, avg_steps={r['dev_after_selection']['avg_steps']:.3f}"
         )
         tp = r["test_probe"]
         lines.append(
@@ -333,7 +333,7 @@ def _markdown_report(results: Dict[str, Dict[str, Any]], cfg: Stage2Config) -> s
         )
         lines.append("")
 
-    lines.append("## 网格搜索全记录（dev F1 after Phase C）")
+    lines.append("## Full Grid-Search Log (dev F1 after Phase C)")
     lines.append("")
     for ds in sorted(results.keys()):
         lines.append(f"### {ds}")
@@ -363,7 +363,7 @@ def parse_args() -> argparse.Namespace:
         "--gw-steps-cap-mult",
         type=float,
         default=1.05,
-        help="与 run_stage2 Phase C 一致。",
+        help="Consistent with run_stage2 Phase C.",
     )
     p.add_argument(
         "--pareto-lambdas",
@@ -376,7 +376,7 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default="auto",
         choices=("auto", "cpu", "cuda"),
-        help="XGBoost 设备：auto 优先 CUDA（不可用时回退 CPU）。",
+        help="XGBoost device: auto prefers CUDA and falls back to CPU if unavailable.",
     )
     return p.parse_args()
 
@@ -388,7 +388,7 @@ def main() -> None:
     allowed = {"hotpotqa", "musique", "2wiki"}
     unknown = [d for d in datasets if d not in allowed]
     if unknown:
-        raise ValueError(f"不支持的数据集：{unknown}")
+        raise ValueError(f"Unsupported dataset: {unknown}")
 
     pl_parts = [p.strip() for p in str(args.pareto_lambdas).split(",") if p.strip()]
     pareto_lambdas: Tuple[float, ...] = tuple(float(x) for x in pl_parts) if pl_parts else (0.1, 0.3, 0.5, 1.0)

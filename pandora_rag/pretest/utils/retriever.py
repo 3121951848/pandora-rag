@@ -1,4 +1,4 @@
-"""文档检索：BM25；以及 Contriever-MS MARCO 召回 + BGE cross-encoder 重排序。"""
+"""Document retrieval: BM25, plus Contriever-MS MARCO recall with BGE cross-encoder reranking."""
 from __future__ import annotations
 
 from typing import List, Optional, Sequence, Tuple
@@ -10,7 +10,7 @@ from transformers import AutoModel, AutoModelForSequenceClassification, AutoToke
 
 
 class BM25Retriever:
-    """在给定文档集合上做 BM25 检索，支持逐步排除已检索文档。"""
+    """Run BM25 retrieval over a document set, with stepwise exclusion of already retrieved documents."""
 
     def __init__(self, documents: List[str]):
         self.documents = documents
@@ -24,8 +24,8 @@ class BM25Retriever:
         exclude_indices: Optional[List[int]] = None,
     ) -> Tuple[List[str], List[float], List[int]]:
         """
-        返回 (文档列表, BM25分数列表, 文档索引列表)。
-        exclude_indices: 已检索过的文档下标，本次不再重复选取。
+        Return (document list, BM25 score list, document index list).
+        exclude_indices: document indices already retrieved and excluded from this step.
         """
         exclude = set(exclude_indices or [])
         scores = self.bm25.get_scores(query.lower().split())
@@ -51,8 +51,8 @@ def _mean_pool(last_hidden: torch.Tensor, attention_mask: torch.Tensor) -> torch
 
 class ContrieverBgeRetriever:
     """
-两阶段检索：Contriever 双塔向量打分短名单，再用 bge-reranker cross-encoder 精排取1 条。
-    需在每条样本开始时调用 ``prepare_docs`` 缓存段落向量；查询随步变化（含 current_answer 拼接）。
+Two-stage retrieval: Contriever dual-encoder vector scoring for a shortlist, then bge-reranker cross-encoder reranking to pick top 1.
+    Call ``prepare_docs`` at the start of each sample to cache passage vectors; queries change by step and include current_answer concatenation.
     """
 
     def __init__(
@@ -107,7 +107,7 @@ class ContrieverBgeRetriever:
         return torch.cat(out_chunks, dim=0)
 
     def prepare_docs(self, docs_pool: List[str]) -> None:
-        """同一题内文档集合固定时调用一次，预计算 Contriever 段落向量。"""
+        """Call once when the document set is fixed within a question to precompute Contriever passage vectors."""
         self._docs_pool = list(docs_pool)
         if not self._docs_pool:
             self._doc_emb = None
@@ -117,8 +117,8 @@ class ContrieverBgeRetriever:
     def encode_docs(
         self, docs_pool: List[str]
     ) -> Tuple[List[str], Optional[torch.Tensor]]:
-        """编码文档并返回 (docs_copy, doc_emb)，不修改实例状态（线程安全）。
-        配合 retrieve_top1 的 docs_pool/doc_emb 参数使用，无需持有锁。"""
+        """Encode documents and return (docs_copy, doc_emb) without modifying instance state; thread-safe.
+        Use with retrieve_top1 docs_pool/doc_emb parameters; no lock required."""
         if not docs_pool:
             return list(docs_pool), None
         emb = self._encode_contriever_batch(docs_pool)
@@ -132,10 +132,10 @@ class ContrieverBgeRetriever:
         docs_pool: Optional[List[str]] = None,
         doc_emb: Optional[torch.Tensor] = None,
     ) -> Tuple[str, float, int]:
-        """在未使用过的文档中返回精排最高分的一条及 reranker 分数。
+        """Return the highest reranked unused document and its reranker score.
 
-        docs_pool / doc_emb 可由 encode_docs() 预计算后传入（线程安全无状态模式）。
-        不传则退化为使用 prepare_docs() 缓存的共享状态（单线程模式）。
+        docs_pool / doc_emb can be precomputed by encode_docs() and passed in for thread-safe stateless mode.
+        If omitted, fall back to the shared state cached by prepare_docs(), for single-thread mode.
         """
         _pool = docs_pool if docs_pool is not None else self._docs_pool
         _emb = doc_emb if doc_emb is not None else self._doc_emb
